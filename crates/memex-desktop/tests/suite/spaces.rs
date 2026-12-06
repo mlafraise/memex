@@ -585,7 +585,9 @@ async fn removing_a_space_moves_its_notes_aside() {
     let (server_folder, local_folder) = (device.space_folder(&server), device.space_folder(&local));
     let internals = device.dir.path().join("app-data/spaces").join(server["id"].as_str().unwrap());
     let token = std::fs::read_to_string(internals.join("credentials")).unwrap();
-    // An edit the server never received.
+    // An edit made while the server was out of reach. Once the link is
+    // back, the removal races with a sync pass: the edit may or may not
+    // have been sent. Either way it must be in the folder moved aside.
     cable.set_online(false);
     std::fs::write(server_folder.join("agency/unsent.md"), "never sent").unwrap();
     cable.set_online(true);
@@ -625,9 +627,12 @@ async fn removing_a_space_moves_its_notes_aside() {
     assert_ne!(state["space"], server["id"]);
     assert_eq!(device.folder(), server_folder);
     converged(&remote, &brain, "agency", &[&device]).await;
-    assert_eq!(device.tree("agency").len(), 1);
+    // The fresh replica holds what the server holds, nothing taken from
+    // the folder moved aside.
+    let sent = remote.get(&brain, "unsent.md").await;
+    assert!(sent.is_none() || sent.as_deref() == Some("never sent"), "{sent:?}");
+    assert_eq!(device.tree("agency").len(), 1 + usize::from(sent.is_some()));
     assert_eq!(disk_tree(&aside[0]), kept);
-    assert_eq!(remote.get(&brain, "unsent.md").await, None);
 
     // The Local space too is only removed by name, and its notes kept.
     let (status, state) = device.post("/desktop/spaces/remove", json!({"space": local["id"]})).await;
