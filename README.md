@@ -27,11 +27,11 @@ of a user, with exactly that user's rights — never more.
   copy of your brains as plain folders on your disk and syncs them in real
   time, merging concurrent edits. The same app builds for Android and iOS.
 
-> Status: release candidate. The server, installer, web UI, MCP + OAuth,
-> members, rights, invitations, visual history and semantic search are in
-> place. The desktop and mobile apps are in the repository and built by the
-> release workflows; they have not been published yet, and signed builds
-> wait for the signing certificates described in
+> Status: 0.1.0, the first public release. The server, installer, web UI,
+> MCP + OAuth, members, rights, invitations, visual history and semantic
+> search are in place. The desktop apps for Windows and macOS are in beta
+> and their builds are not signed yet; signed builds wait for the signing
+> certificates described in
 > [docs/desktop-release.md](docs/desktop-release.md) and
 > [docs/mobile.md](docs/mobile.md).
 
