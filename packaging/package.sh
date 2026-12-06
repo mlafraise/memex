@@ -4,7 +4,7 @@
 #   packaging/package.sh <binary> <version> <target> <output-dir>
 #
 # Produces, in <output-dir>:
-#   memex-<version>-<target>.tar.gz          the archive (binary, LICENSE, README)
+#   memex-<version>-<target>.tar.gz          the archive (binary, LICENSE, NOTICE, README)
 #   memex-<version>-<target>.tar.gz.sha256   its checksum, checked by install.sh
 #
 # The archive layout is what install.sh and the self-updater expect: a single
@@ -33,7 +33,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/$name" "$out"
 cp "$binary" "$work/$name/memex"
 chmod 0755 "$work/$name/memex"
-for doc in LICENSE README.md; do
+for doc in LICENSE NOTICE README.md; do
     if [ -f "$root/$doc" ]; then
         cp "$root/$doc" "$work/$name/$doc"
     fi

@@ -5,7 +5,7 @@ description = "Memex desktop and mobile app: a native window around the memex-de
 # and the release workflows fail when they differ.
 version = "0.1.0"
 edition = "2021"
-license = "FSL-1.1-ALv2"
+license = "Apache-2.0"
 repository = "https://github.com/mlafraise/memex"
 rust-version = "1.88"
 publish = false

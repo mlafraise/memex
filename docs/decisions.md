@@ -504,10 +504,9 @@ See [encryption.md](encryption.md) for the feature and
 
 ## License and contributions
 
-- **License: Functional Source License, `FSL-1.1-ALv2`.** Memex is
-  source-available: free to use, modify and self-host, not to be offered as
-  a competing product or service. Each version becomes Apache 2.0 two years
-  after its release.
+- **License: Apache License 2.0, `Apache-2.0`.** Memex is open source:
+  free to use, modify, distribute and self-host, including commercially.
+  Versions up to 0.1.0-rc.3 were published under `FSL-1.1-ALv2`.
 - **Contributions require a CLA** ([CLA.md](../CLA.md)) that allows the
   project to relicense them, including under commercial terms. Signatures
   are collected by the CLA Assistant GitHub Action on the `cla-signatures`

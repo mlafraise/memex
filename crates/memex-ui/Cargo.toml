@@ -3,7 +3,7 @@ name = "memex-ui"
 description = "The Memex web UI: a Leptos single-page app compiled to WebAssembly"
 version = "0.1.0"
 edition = "2021"
-license = "FSL-1.1-ALv2"
+license = "Apache-2.0"
 publish = false
 
 # Not a member of the root workspace: it targets wasm32 and has its own

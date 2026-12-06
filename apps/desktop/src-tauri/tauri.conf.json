@@ -27,7 +27,7 @@
     "publisher": "Memex",
     "copyright": "Copyright (c) Memex contributors",
     "homepage": "https://github.com/mlafraise/memex",
-    "license": "FSL-1.1-ALv2",
+    "license": "Apache-2.0",
     "licenseFile": "../../../LICENSE",
     "icon": [
       "icons/32x32.png",

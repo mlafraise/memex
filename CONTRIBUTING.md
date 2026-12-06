@@ -9,8 +9,8 @@ is organized.
 - **English first.** Code, comments, commit messages, issues and
   documentation are in English. The interface is translated (see below).
 - **Security issues are not public issues.** See [SECURITY.md](SECURITY.md).
-- **License and CLA.** Memex is source-available under the
-  [Functional Source License](LICENSE) (`FSL-1.1-ALv2`). Before a pull
+- **License and CLA.** Memex is open source under the
+  [Apache License 2.0](LICENSE) (`Apache-2.0`). Before a pull
   request can be merged you must sign the
   [Contributor License Agreement](CLA.md): you keep the copyright on your
   contribution and grant the project the right to distribute it under the
