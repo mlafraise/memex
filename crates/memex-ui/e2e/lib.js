@@ -12,8 +12,8 @@ const PASSWORD = 'correct horse battery';
 
 // Texts of menu entries, per language.
 const M = {
-  en: { newNote: 'New note', newFolder: 'New folder', upload: 'Upload files', rename: 'Rename', moveTo: 'Move to…', del: 'Delete', share: 'Share…', signOut: 'Sign out', history: 'History' },
-  fr: { newNote: 'Nouvelle note', newFolder: 'Nouveau dossier', upload: 'Importer des fichiers', rename: 'Renommer', moveTo: 'Déplacer vers…', del: 'Supprimer', share: 'Partager…', signOut: 'Se déconnecter', history: 'Historique' },
+  en: { newNote: 'New note', newFolder: 'New folder', upload: 'Upload files', rename: 'Rename', moveTo: 'Move to…', del: 'Delete', share: 'Share…', signOut: 'Sign out', history: 'History', searchHere: 'Search in this folder' },
+  fr: { newNote: 'Nouvelle note', newFolder: 'Nouveau dossier', upload: 'Importer des fichiers', rename: 'Renommer', moveTo: 'Déplacer vers…', del: 'Supprimer', share: 'Partager…', signOut: 'Se déconnecter', history: 'Historique', searchHere: 'Rechercher dans ce dossier' },
 }[LANG];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

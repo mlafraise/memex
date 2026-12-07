@@ -60,6 +60,28 @@ pub enum SearchMode {
     Hybrid,
 }
 
+/// What [`Service::search_within`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions<'a> {
+    /// Most results wanted (clamped to `1..=100`).
+    pub limit: usize,
+    /// `None` for hybrid when semantic search is available, keyword
+    /// otherwise.
+    pub mode: Option<SearchMode>,
+    /// Also look in archived notes, notes replaced by another, and
+    /// archived passages.
+    pub include_archived: bool,
+    /// Only look in this folder and below it (a path of the brain, such as
+    /// `Clients/Martin`); empty for the whole brain.
+    pub folder: &'a str,
+}
+
+impl Default for SearchOptions<'_> {
+    fn default() -> Self {
+        SearchOptions { limit: 20, mode: None, include_archived: false, folder: "" }
+    }
+}
+
 /// Which side of a hybrid search found a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1106,7 +1128,7 @@ impl Service {
                 "semantic search is not enabled on this server",
             )
         })?;
-        let allow = self.searchable(&brain, &access, false)?;
+        let allow = self.searchable(&brain, &access, false, "")?;
         let ranked = self.semantic_ranked(&brain, &allow, embedder.as_ref(), query, limit.clamp(1, 100))?;
         Ok(ranked
             .into_iter()
@@ -1149,9 +1171,31 @@ impl Service {
         mode: Option<SearchMode>,
         include_archived: bool,
     ) -> Result<SearchResults> {
+        self.search_within(p, brain_id, query, &SearchOptions { limit, mode, include_archived, folder: "" })
+    }
+
+    /// [`Service::search_in`], optionally restricted to one folder and
+    /// what is below it (`options.folder`).
+    ///
+    /// The restriction is part of how candidates are chosen, on both
+    /// sides: the full-text query only matches notes of the folder and the
+    /// vectors of other notes are not compared. The best `limit` notes of
+    /// the folder are therefore returned however many notes outside of it
+    /// match better. Rights are unchanged: a folder holding nothing the
+    /// caller can read, like one that does not exist, gives no result.
+    pub fn search_within(
+        &self,
+        p: &Principal,
+        brain_id: &str,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<SearchResults> {
+        let SearchOptions { limit, mode, include_archived, folder } = *options;
         let (brain, access) = self.open_brain(p, brain_id)?;
+        let folder = crate::archive::search_folder(folder)?;
         let scope = if include_archived { memex_search::Scope::All } else { memex_search::Scope::Live };
-        let allow = self.searchable(&brain, &access, include_archived)?;
+        let within = scope.within(folder.as_str());
+        let allow = self.searchable(&brain, &access, include_archived, folder.as_str())?;
         let limit = limit.clamp(1, 100);
         let embedder = self.semantic.embedder().filter(|_| self.semantic.available());
         let semantic_available = embedder.is_some();
@@ -1161,7 +1205,7 @@ impl Service {
             (None, Some(_)) => SearchMode::Hybrid,
         };
         let keyword =
-            |depth: usize| self.index(&brain)?.search_in(scope, query, depth, &|path| access.can_read(path));
+            |depth: usize| self.index(&brain)?.search_in(within, query, depth, &|path| access.can_read(path));
         let from_keyword = |hit: memex_search::Hit, matched: MatchKind, score: f32| SearchHit {
             path: hit.path,
             title: hit.title,

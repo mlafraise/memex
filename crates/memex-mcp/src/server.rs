@@ -280,6 +280,9 @@ struct SearchParams {
     /// Default: false.
     #[serde(default)]
     include_archived: Option<bool>,
+    /// Only search this folder and its sub-folders, for example `Clients/Martin`.
+    #[serde(default)]
+    folder: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -842,6 +845,7 @@ impl MemexServer {
                 neighbors: args.neighbors.map_or(defaults.neighbors, |n| n as usize),
                 now: defaults.now,
                 include_archived: args.include_archived.unwrap_or(false),
+                folder: args.folder.as_deref().unwrap_or(""),
             };
             let found = service.retrieve(p, &args.brain, &args.query, &options)?;
             Ok(json!({

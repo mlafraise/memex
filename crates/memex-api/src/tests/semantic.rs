@@ -266,3 +266,79 @@ async fn semantic_results_follow_the_callers_rights() {
     let status = get(&s, &admin, "/admin/semantic").await;
     assert_eq!((&status["enabled"], &status["index"]["chunks"]), (&json!(true), &json!(5)));
 }
+
+/// `folder` restricts the search to one folder: its notes are returned
+/// even when more notes than any answer holds match better elsewhere.
+#[tokio::test]
+async fn search_is_limited_to_a_folder_over_http() {
+    let s = server().await;
+    let admin = s.admin().await;
+    let b = s.brain(&admin, "Agence").await;
+    for i in 0..110 {
+        s.put(&admin, &b, &format!("Archive/{i:03}.md"), "# Zanzibar\n\nzanzibar zanzibar zanzibar\n").await;
+    }
+    let filler = "Minutes of a meeting about invoices, suppliers, deadlines and holidays.";
+    for path in ["Clients/Martin/one.md", "Clients/Martin/Sub/two.md", "Clients/Martin & Co/three.md"] {
+        s.put(&admin, &b, path, &format!("# Call\n\n{filler} Zanzibar came up once.\n")).await;
+    }
+    s.put(&admin, &b, "Clients/Martinez/four.md", "# Zanzibar\n\nzanzibar\n").await;
+    let search = |c: &Client, query: &str| {
+        let url = s.api(&format!("/brains/{b}/search?q=zanzibar&{query}"));
+        let c = c.clone();
+        async move {
+            let res = c.get(url).send().await.unwrap();
+            (res.status(), res.json::<Value>().await.unwrap())
+        }
+    };
+    let found = |v: &Value| {
+        let mut paths = hit_paths(v);
+        paths.sort();
+        paths
+    };
+
+    let (status, everywhere) = search(&admin, "limit=100").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(everywhere["hits"].as_array().unwrap().len(), 100);
+    assert!(!hit_paths(&everywhere).iter().any(|p| p.starts_with("Clients/Martin/")));
+
+    let (_, inside) = search(&admin, "folder=Clients/Martin").await;
+    assert_eq!(found(&inside), ["Clients/Martin/Sub/two.md", "Clients/Martin/one.md"]);
+    assert_eq!(sorted_keys(&inside), sorted_keys(&everywhere));
+    let (_, one) = search(&admin, "folder=Clients%2FMartin&limit=1").await;
+    assert_eq!(one["hits"].as_array().unwrap().len(), 1);
+    assert!(hit_paths(&one)[0].starts_with("Clients/Martin/"));
+    // Encoded as any path is; slashes around it and an empty value are fine.
+    let (_, encoded) = search(&admin, "folder=Clients%2FMartin%20%26%20Co").await;
+    assert_eq!(found(&encoded), ["Clients/Martin & Co/three.md"]);
+    let (_, slashes) = search(&admin, "folder=/Clients/Martin/Sub/").await;
+    assert_eq!(found(&slashes), ["Clients/Martin/Sub/two.md"]);
+    let (_, empty) = search(&admin, "folder=&limit=100").await;
+    assert_eq!(empty["hits"].as_array().unwrap().len(), 100);
+    // With the other parameters.
+    let (_, keyword) = search(&admin, "folder=Clients/Martin&mode=keyword&include_archived=true").await;
+    assert_eq!(found(&keyword), found(&inside));
+    for folder in ["Clients/Mart", "clients/martin", "Clients/Martin/one.md", "Nowhere"] {
+        let (status, none) = search(&admin, &format!("folder={folder}")).await;
+        assert_eq!((status, &none["hits"]), (StatusCode::OK, &json!([])), "{folder}");
+    }
+    let (status, refused) = search(&admin, "folder=../Agence").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["error"]["code"], "error-path-invalid", "{refused}");
+
+    // A guest of one folder: a folder above it shows that folder only, and
+    // a folder it cannot see answers exactly like one that does not exist.
+    let (guest, _) = s
+        .invite(
+            &admin,
+            "guest@example.test",
+            "guest",
+            json!([{"brain_id": b, "path": "Clients/Martin/Sub", "level": "read"}]),
+        )
+        .await;
+    let (_, above) = search(&guest, "folder=Clients").await;
+    assert_eq!(found(&above), ["Clients/Martin/Sub/two.md"]);
+    let (hidden_status, hidden) = search(&guest, "folder=Archive").await;
+    let (missing_status, missing) = search(&guest, "folder=Nowhere").await;
+    assert_eq!((hidden_status, &hidden), (missing_status, &missing));
+    assert_eq!((hidden_status, &hidden["hits"]), (StatusCode::OK, &json!([])));
+}

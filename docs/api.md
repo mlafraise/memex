@@ -135,7 +135,7 @@ invitation that was not sent by an administrator answers 409
 | POST | `/brains/{brain}/folders` | `{path}` → 204 |
 | GET | `/brains/{brain}/history/{path}` | → `{changes: [{seq, path, op, hash, prev_hash, size, author_id, author_name, via, client, commit_oid, at, moved_from, moved_to}]}` newest first: the [entries of the history](#history-entries) |
 | GET | `/brains/{brain}/links/{path}` | → `{outgoing, incoming, unresolved}` |
-| GET | `/brains/{brain}/search?q=&limit=&mode=&include_archived=` | → `{hits: [{path, title, snippet, score, match}], mode, semantic_available}`. See [Search](#search). |
+| GET | `/brains/{brain}/search?q=&limit=&mode=&include_archived=&folder=` | → `{hits: [{path, title, snippet, score, match}], mode, semantic_available}`. See [Search](#search). |
 | GET | `/brains/{brain}/graph?include_archived=` | → `{nodes: [{path, title, degree, archived?}], edges: [{source, target}]}`. Archived notes and their links are left out unless `include_archived` is set. |
 | POST | `/brains/{brain}/archive` | `{paths: [..], archived}` → `{files: [meta]}`. Archives notes or restores them. See [Soft forgetting](#soft-forgetting). |
 | POST | `/brains/{brain}/archive/passage` | `{path, archived, lines?: [first, last], section?, text?, all?, if_match?}` → `{meta}`. Archives or restores a passage of a note. |
@@ -240,6 +240,26 @@ Each hit has:
 Only notes the caller can read are searched, in every mode. Archived notes,
 notes replaced by another and archived passages are left out unless
 `include_archived` is `true` (or `1`); see [Soft forgetting](#soft-forgetting).
+
+`folder` limits the search to one folder and everything below it: a path of
+the brain such as `Clients/Martin`, percent-encoded like any query value.
+Without it, or when it is empty, the whole brain is searched. The folder is
+part of how candidates are chosen, in every mode: the full-text query only
+matches notes of the folder and only their vectors are compared, so `limit`
+is filled with the best notes of the folder however many notes outside of it
+match better. Scores are the ones the same notes get in a search of the whole
+brain.
+
+- Whole path segments are compared, with their case, as paths are stored:
+  `Clients/Martin` holds `Clients/Martin/2024/brief.md`, and neither
+  `Clients/Martinez/x.md` nor `clients/martin/x.md`. Slashes around the value
+  are ignored. The path of a note is not a folder and matches nothing.
+- Rights are unchanged: only notes the caller can read are returned, so a
+  folder above the one a caller was given shows that folder only. A folder
+  that does not exist, one the caller cannot see and one that holds no match
+  all answer `200` with the same empty `hits`.
+- A value that cannot be a path of a brain (`..`, an empty segment, a
+  reserved name) is refused with `400` `error-path-invalid`.
 
 ### Soft forgetting
 

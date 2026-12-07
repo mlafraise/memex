@@ -152,6 +152,11 @@ The same build serves three situations and discovers which one it is in:
   leave the app and the update check go through the shell's commands.
 - **Semantic search.** The mode switch (hybrid / exact words / by meaning) appears once a
   search answer says `semantic_available: true`; no `mode` parameter is sent before that.
+- **Search in a folder.** *Search in this folder*, in the menu of a folder (tree and folder
+  page), opens the search page limited to it. The folder is in the address
+  (`/search?q=…&folder=Clients/Martin`) and shown as a chip whose cross returns to the whole
+  brain. The restriction is applied by the server (`folder` of the search API), never by
+  filtering results in the page.
 - **Phones.** Below 720 px the layout switches to Home / Graph / More with bottom sheets,
   safe-area padding, pull-to-refresh and a formatting bar above the keyboard.
 

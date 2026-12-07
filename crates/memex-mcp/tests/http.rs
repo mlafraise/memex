@@ -1337,3 +1337,75 @@ async fn archived_passages_are_left_out_of_reads_and_search_and_never_lost() {
     let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "ocelot" })).await.ok();
     assert_eq!(Env::paths(&found, "results"), [p]);
 }
+
+/// `folder` makes the notes of one folder the only candidates: they are
+/// returned even when more notes than a search considers match better
+/// elsewhere, and the budget is spent on them alone.
+#[tokio::test]
+async fn search_can_be_limited_to_a_folder() {
+    let e = env().await;
+    let b = e.brain();
+    for i in 0..160 {
+        let text = b"# Zebras\n\nzebras zebras zebras\n".to_vec();
+        e.service
+            .write(&e.admin, &e.brain.id, &format!("Archive/{i:03}.md"), text, WriteMode::Overwrite)
+            .unwrap();
+    }
+    let schema = e.rpc(ADMIN, "tools/list", json!({})).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "search")
+        .unwrap()["inputSchema"]
+        .clone();
+    assert!(schema["properties"]["folder"]["description"].as_str().unwrap().len() < 120, "{schema}");
+    assert_eq!(schema["required"], json!(["brain", "query"]));
+
+    for semantic in [false, true] {
+        if semantic {
+            enable_semantic(&e);
+        }
+        let mode = if semantic { "hybrid" } else { "keyword" };
+        let everywhere = e
+            .call(ADMIN, "search", json!({ "brain": b, "query": "zebras", "limit": 50, "max_tokens": 20000 }))
+            .await
+            .ok();
+        assert_eq!(
+            (everywhere["mode"].as_str(), everywhere["results"].as_array().unwrap().len()),
+            (Some(mode), 50)
+        );
+        assert!(Env::paths(&everywhere, "results").iter().all(|p| p.starts_with("Archive/")), "{mode}");
+
+        let args = json!({ "brain": b, "query": "zebras", "folder": "Clients" });
+        let found = e.call(ADMIN, "search", args).await.ok();
+        assert_eq!(found["mode"], mode);
+        assert_eq!(Env::paths(&found, "results"), ["Clients/Leroux/note.md"], "{mode}");
+        assert_eq!(found["truncated"], false);
+        let args = json!({ "brain": b, "query": "zebras", "folder": "/Clients/Leroux/", "max_tokens": 200 });
+        let found = e.call(ADMIN, "search", args).await.ok();
+        assert_eq!(Env::paths(&found, "results"), ["Clients/Leroux/note.md"], "{mode}");
+        // No folder, or an empty one: the whole brain.
+        let args = json!({ "brain": b, "query": "zebras", "folder": "", "limit": 3 });
+        assert_eq!(e.call(ADMIN, "search", args).await.ok()["results"].as_array().unwrap().len(), 3);
+
+        // The cap of the client still applies, and a folder outside of it
+        // answers like one that does not exist.
+        let args = |folder: &str| json!({ "brain": b, "query": "zebras", "folder": folder });
+        let capped = e.call(CLIENTS_RO, "search", args("Clients")).await.ok();
+        assert_eq!(Env::paths(&capped, "results"), ["Clients/Leroux/note.md"], "{mode}");
+        let hidden = e.call(CLIENTS_RO, "search", args("Finance")).await.ok();
+        let missing = e.call(CLIENTS_RO, "search", args("Nowhere")).await.ok();
+        assert_eq!(hidden, missing, "{mode}");
+        assert_eq!(hidden["results"], json!([]), "{mode}");
+        assert_eq!(e.call(CLIENTS_RO, "search", args("Archive")).await.ok(), missing, "{mode}");
+        for folder in ["Client", "clients", "Clients/Leroux/note.md"] {
+            assert_eq!(
+                e.call(ADMIN, "search", args(folder)).await.ok()["results"],
+                json!([]),
+                "{mode} {folder}"
+            );
+        }
+    }
+    let err = e.call(ADMIN, "search", json!({ "brain": b, "query": "zebras", "folder": "../x" })).await.err();
+    assert!(err.starts_with("error-path-invalid"), "{err}");
+}

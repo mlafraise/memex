@@ -2,6 +2,8 @@
 //! offers a choice when the server says it is available, and older servers
 //! are sent exactly the request they always got.
 
+use crate::logic::paths;
+
 /// How notes are matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -65,6 +67,31 @@ pub fn suggest_semantic(hits: usize, used: Mode, semantic_available: bool) -> bo
     hits == 0 && semantic_available && used == Mode::Keyword
 }
 
+/// A `folder` parameter as the search works with it: without the slashes
+/// around it. Empty means the whole brain.
+pub fn folder_scope(param: &str) -> &str {
+    param.trim().trim_matches('/')
+}
+
+/// Address of the search page for `query`, limited to `folder` unless it
+/// is empty. The folder is part of the address, so that a scoped search
+/// can be reloaded, bookmarked and shared.
+pub fn search_url(query: &str, folder: &str) -> String {
+    let mut url = format!("/search?q={}", paths::encode_segment(query));
+    let folder = folder_scope(folder);
+    if !folder.is_empty() {
+        url.push_str("&folder=");
+        url.push_str(&paths::encode_path(folder));
+    }
+    url
+}
+
+/// The `folder` query parameter to add to an API search, if any.
+pub fn folder_param(folder: &str) -> Option<String> {
+    let folder = folder_scope(folder);
+    (!folder.is_empty()).then(|| format!("&folder={}", paths::encode_segment(folder)))
+}
+
 /// True for a hit that no keyword matched (shown with a badge).
 pub fn by_meaning_only(match_kind: Option<&str>) -> bool {
     match_kind == Some("semantic")
@@ -94,6 +121,25 @@ mod tests {
         assert_eq!(mode_used(None), Mode::Keyword);
         assert_eq!(mode_used(Some("semantic")), Mode::Semantic);
         assert_eq!(mode_used(Some("hybrid")), Mode::Hybrid);
+    }
+
+    #[test]
+    fn a_folder_scope_is_kept_in_the_address() {
+        assert_eq!(search_url("", ""), "/search?q=");
+        assert_eq!(search_url("a b", ""), "/search?q=a%20b");
+        assert_eq!(search_url("a b", "/"), "/search?q=a%20b");
+        assert_eq!(search_url("", "Clients/Martin"), "/search?q=&folder=Clients/Martin");
+        // Slashes stay readable; everything a query string gives a meaning
+        // to is encoded.
+        assert_eq!(
+            search_url("x&y", "/Clients/Martin & Co+1/"),
+            "/search?q=x%26y&folder=Clients/Martin%20%26%20Co%2B1"
+        );
+        assert_eq!(search_url("é", "Équipe"), "/search?q=%C3%A9&folder=%C3%89quipe");
+        assert_eq!(folder_scope(" /a/b/ "), "a/b");
+        assert_eq!(folder_param(""), None);
+        assert_eq!(folder_param("/"), None);
+        assert_eq!(folder_param("a/b c").as_deref(), Some("&folder=a%2Fb%20c"));
     }
 
     #[test]

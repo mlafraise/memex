@@ -144,7 +144,7 @@ fn rerank_by_use<T>(ranked: Vec<(T, f32, i64, i64)>, now: i64) -> Vec<T> {
 
 /// What [`Service::retrieve`] is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetrieveOptions {
+pub struct RetrieveOptions<'a> {
     /// Most results wanted (clamped to `1..=MAX_RESULTS`).
     pub limit: usize,
     /// Token budget of the results (clamped to [`MAX_TOKENS_RANGE`]).
@@ -157,9 +157,12 @@ pub struct RetrieveOptions {
     /// Also look in archived notes, notes replaced by another, and
     /// archived passages.
     pub include_archived: bool,
+    /// Only look in this folder and below it (a path of the brain, such as
+    /// `Clients/Martin`); empty for the whole brain.
+    pub folder: &'a str,
 }
 
-impl Default for RetrieveOptions {
+impl Default for RetrieveOptions<'_> {
     fn default() -> Self {
         RetrieveOptions {
             limit: 10,
@@ -167,6 +170,7 @@ impl Default for RetrieveOptions {
             neighbors: 0,
             now: memex_core::now(),
             include_archived: false,
+            folder: "",
         }
     }
 }
@@ -341,7 +345,9 @@ impl Service {
     /// available, by the vectors; each ranking is adjusted by
     /// [`use_factor`] and the two are merged by reciprocal rank fusion.
     /// Archived notes and passages take no part unless
-    /// `options.include_archived` is set.
+    /// `options.include_archived` is set. With `options.folder`, only the
+    /// notes of that folder are candidates on either side, so `limit` and
+    /// the budget are filled from the folder alone.
     /// The answer says which mode ran. Results are added best first until
     /// `limit` is reached or the next one does not fit in `max_tokens`; an
     /// excerpt that only fits in part is cut.
@@ -417,11 +423,14 @@ impl Service {
         // and a note that disappeared meanwhile must not cost a result.
         let depth = (limit * 3).clamp(30, 150);
         let scope = if options.include_archived { Scope::All } else { Scope::Live };
+        let folder = crate::archive::search_folder(options.folder)?;
         let keyword =
-            self.index(brain)?.search_ranked_in(scope, query, depth, &|path| access.can_read(path))?;
+            self.index(brain)?.search_ranked_in(scope.within(folder.as_str()), query, depth, &|path| {
+                access.can_read(path)
+            })?;
         let semantic = match embedder {
             Some(embedder) => {
-                let allow = self.searchable(brain, access, options.include_archived)?;
+                let allow = self.searchable(brain, access, options.include_archived, folder.as_str())?;
                 self.semantic_ranked(brain, &allow, embedder, query, depth)?
             }
             None => Vec::new(),

@@ -81,13 +81,14 @@ fn delegate(p: &Principal, brain: &Brain, path: &str) -> Principal {
     }
 }
 
-fn options() -> RetrieveOptions {
+fn options() -> RetrieveOptions<'static> {
     RetrieveOptions {
         limit: 10,
         max_tokens: DEFAULT_MAX_TOKENS,
         neighbors: 0,
         now: NOW,
         include_archived: false,
+        folder: "",
     }
 }
 
@@ -551,4 +552,113 @@ fn nothing_outside_the_rights_of_the_caller_is_ever_returned() {
     // No right on the brain at all: it does not exist.
     let stranger = Principal { user_id: "nobody".into(), role: Role::Member, ..e.admin.clone() };
     assert!(e.svc.retrieve(&stranger, &e.brain.id, "okapi", &options()).is_err());
+}
+
+/// A brain where the notes of `Clients/Martin` match "zebra migration
+/// report" far less well than 160 notes elsewhere: more than a search of
+/// the whole brain ever considers.
+fn seed_drowned_folder(e: &Env) {
+    for i in 0..160 {
+        put(e, &format!("Archive/{i:03}.md"), "# Zebra migration report\n\nzebra migration report\n", 1);
+    }
+    let filler = "Minutes of a long meeting about invoices, suppliers, deadlines and holidays. ".repeat(6);
+    for name in ["one", "two", "Sub/three", "Sub/Deep/four"] {
+        let text = format!("# Call {name}\n\n{filler}\nThen the zebra migration report was mentioned.\n");
+        put(e, &format!("Clients/Martin/{name}.md"), &text, 400);
+    }
+    // Next to the folder, and named like it up to a point.
+    put(e, "Clients/Martinez/five.md", "# Zebra migration report\n\nzebra migration report\n", 1);
+}
+
+#[test]
+fn a_folder_fills_the_limit_and_the_budget_on_its_own() {
+    let e = env();
+    seed_drowned_folder(&e);
+    let query = "zebra migration report";
+    let inside = |path: &str| path.starts_with("Clients/Martin/");
+    for semantic in [false, true] {
+        if semantic {
+            enable_semantic(&e);
+        }
+        let mode = if semantic { SearchMode::Hybrid } else { SearchMode::Keyword };
+        // In the whole brain the folder is drowned, whatever is asked for.
+        let everywhere = retrieve(
+            &e,
+            &e.admin,
+            query,
+            RetrieveOptions { limit: MAX_RESULTS, max_tokens: MAX_TOKENS_RANGE.1, ..options() },
+        );
+        assert_eq!((everywhere.mode, everywhere.results.len()), (mode, MAX_RESULTS));
+        assert!(!paths(&everywhere).iter().any(|path| inside(path)), "{mode:?}");
+
+        // In the folder, its notes are the candidates: they fill the limit.
+        let scoped = RetrieveOptions { folder: "Clients/Martin", ..options() };
+        let found = retrieve(&e, &e.admin, query, scoped);
+        assert_eq!(found.mode, mode);
+        let mut got = paths(&found);
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "Clients/Martin/Sub/Deep/four.md",
+                "Clients/Martin/Sub/three.md",
+                "Clients/Martin/one.md",
+                "Clients/Martin/two.md"
+            ],
+            "{mode:?}"
+        );
+        let two = retrieve(&e, &e.admin, query, RetrieveOptions { limit: 2, ..scoped });
+        assert_eq!(two.results.len(), 2);
+        assert!(paths(&two).iter().all(|path| inside(path)), "{mode:?}");
+        // And the budget: what fits comes from the folder.
+        let tight = retrieve(&e, &e.admin, query, RetrieveOptions { max_tokens: 200, ..scoped });
+        assert!(tight.truncated && !tight.results.is_empty() && tight.tokens <= 200, "{mode:?}");
+        assert!(paths(&tight).iter().all(|path| inside(path)), "{mode:?}");
+        // Sub-folders, and slashes around the folder.
+        let sub =
+            retrieve(&e, &e.admin, query, RetrieveOptions { folder: "/Clients/Martin/Sub/", ..options() });
+        let mut got = paths(&sub);
+        got.sort_unstable();
+        assert_eq!(got, ["Clients/Martin/Sub/Deep/four.md", "Clients/Martin/Sub/three.md"], "{mode:?}");
+        // Whole segments, case included; a note is not a folder.
+        for folder in ["Clients/Mart", "clients/martin", "Clients/Martin/one.md", "Nowhere"] {
+            let none = retrieve(&e, &e.admin, query, RetrieveOptions { folder, ..options() });
+            assert_eq!((none.results.len(), none.tokens, none.truncated), (0, 0, false), "{mode:?} {folder}");
+        }
+    }
+    // A path that cannot be one of a brain is refused, as everywhere else.
+    let refused =
+        e.svc.retrieve(&e.admin, &e.brain.id, query, &RetrieveOptions { folder: "../Agency", ..options() });
+    assert_eq!(refused.unwrap_err().code, "error-path-invalid");
+}
+
+#[test]
+fn a_folder_never_widens_what_the_caller_reads() {
+    let e = env();
+    seed_drowned_folder(&e);
+    let query = "zebra migration report";
+    let capped = delegate(&e.admin, &e.brain, "Clients/Martin/Sub");
+    for semantic in [false, true] {
+        if semantic {
+            enable_semantic(&e);
+        }
+        let found = |folder: &'static str| -> Vec<String> {
+            let found = retrieve(&e, &capped, query, RetrieveOptions { folder, ..options() });
+            let mut got: Vec<String> = found.results.into_iter().map(|r| r.path).collect();
+            got.sort_unstable();
+            got
+        };
+        let readable = ["Clients/Martin/Sub/Deep/four.md", "Clients/Martin/Sub/three.md"];
+        // A folder above what is granted shows what is granted, no more.
+        for folder in ["", "Clients", "Clients/Martin", "Clients/Martin/Sub"] {
+            assert_eq!(found(folder), readable, "{folder}");
+        }
+        assert_eq!(found("Clients/Martin/Sub/Deep"), readable[..1]);
+        // A folder the caller cannot see answers like one that does not exist.
+        let hidden = retrieve(&e, &capped, query, RetrieveOptions { folder: "Archive", ..options() });
+        let missing = retrieve(&e, &capped, query, RetrieveOptions { folder: "Nowhere", ..options() });
+        assert_eq!(serde_json::to_value(&hidden).unwrap(), serde_json::to_value(&missing).unwrap());
+        assert!(hidden.results.is_empty());
+        assert!(found("Clients/Martinez").is_empty());
+    }
 }

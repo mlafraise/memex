@@ -106,7 +106,7 @@ are relative to the root of the brain and use `/` (for example `Clients/Martin/b
 | `delete_path` | Deletes a note, or a folder and everything in it; returns the number of files deleted. |
 | `create_folder` | Creates an empty folder. |
 | `archive_note` | Archives a note that is outdated, or restores it (`archived: false`). With `superseded_by`: marks it as replaced by that note. With `section` or `text`: archives or restores only that passage of the note. Nothing is deleted. |
-| `search` | The passages that best answer a `query`: full-text search, fused with semantic search where it is enabled (see [below](#how-search-answers)). Returns `mode` (`hybrid` or `keyword`), `results` (path, title, heading path, excerpt, day of last change), `truncated` and `tokens`. Options: `limit` (default 10, at most 50), `max_tokens` (default 2000), `neighbors` (default 0), `include_archived` (default false). |
+| `search` | The passages that best answer a `query`: full-text search, fused with semantic search where it is enabled (see [below](#how-search-answers)). Returns `mode` (`hybrid` or `keyword`), `results` (path, title, heading path, excerpt, day of last change), `truncated` and `tokens`. Options: `limit` (default 10, at most 50), `max_tokens` (default 2000), `neighbors` (default 0), `include_archived` (default false), `folder` (default: the whole brain). |
 | `get_links` | Outgoing links, backlinks and unresolved wiki links of a note. |
 | `recent_changes` | Latest changes in a brain (`limit` default 20): path, operation, author, interface, AI client, time (UTC). |
 
@@ -197,6 +197,14 @@ and stops at a budget.
   them: demotion reorders, it does not hide. Reads are not recorded in an encrypted brain,
   where the last use is the last modification. The search of the web interface is not
   reordered by either factor.
+- **One folder.** With `folder` (a path such as `Clients/Martin`), only the notes of that
+  folder and of its sub-folders are candidates, on the full-text side and on the vector
+  side alike. `limit` and `max_tokens` are therefore spent on the folder alone: its best
+  passages come back even when a thousand notes elsewhere in the brain match better. This
+  is the way to search a large brain when the folder is known; filtering the results of a
+  search of the whole brain by path can leave nothing. Whole path segments are compared,
+  with their case. The caps chosen at consent still apply: a folder the client cannot see
+  answers like one that does not exist, with no result.
 - **Linked notes.** With `neighbors` set to 1–5 (default 0: none), each of the first three
   results lists up to that many notes it links to, then notes linking to it, as `links`
   (`path` and `title` only). They count in the budget and are the first thing dropped when

@@ -109,6 +109,11 @@ async fn files_edited_on_disk_reach_everyone_and_the_local_index() {
             found["hits"][0]["path"] == "Notes/alpha.md"
         })
         .await;
+        // Limited to a folder, on a replica as on the server.
+        let (_, found) = device.get(&format!("/brains/{brain}/search?q=quokka&folder=Notes")).await;
+        assert_eq!(found["hits"][0]["path"], "Notes/alpha.md");
+        let (_, found) = device.get(&format!("/brains/{brain}/search?q=quokka&folder=Attachments")).await;
+        assert_eq!(found["hits"], json!([]));
         let (_, links) = device.get(&format!("/brains/{brain}/links/Notes/beta.md")).await;
         assert_eq!(links["incoming"], json!(["Notes/alpha.md"]));
         let (_, graph) = device.get(&format!("/brains/{brain}/graph")).await;

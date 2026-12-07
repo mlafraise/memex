@@ -811,3 +811,176 @@ fn enabling_installs_the_published_model_then_indexes() {
     assert!(status.install.error.unwrap().contains("model.safetensors"));
     assert_eq!(svc.search_with(&admin, &brain.id, "zebra", 5, None).unwrap().mode, SearchMode::Keyword);
 }
+
+fn search_within(
+    e: &Env,
+    p: &Principal,
+    query: &str,
+    folder: &str,
+    mode: SearchMode,
+    limit: usize,
+) -> Vec<String> {
+    let options = SearchOptions { limit, mode: Some(mode), folder, ..SearchOptions::default() };
+    let results = e.svc.search_within(p, &e.brain.id, query, &options).unwrap();
+    assert_eq!(results.mode, mode);
+    results.hits.into_iter().map(|h| h.path).collect()
+}
+
+const EVERY_MODE: [SearchMode; 3] = [SearchMode::Keyword, SearchMode::Semantic, SearchMode::Hybrid];
+
+/// The whole point of searching a folder: its notes are the candidates.
+/// Here they match far less well than 160 notes elsewhere, more than any
+/// search of the whole brain considers, and are still what is returned.
+#[test]
+fn a_folder_is_searched_on_its_own_in_every_mode() {
+    let e = env();
+    for i in 0..160 {
+        put(&e, &format!("Archive/{i:03}.md"), "# Zebra migration report\n\nzebra migration report\n");
+    }
+    let filler = "Minutes of a meeting about invoices, suppliers, deadlines and holidays.";
+    for name in ["one", "two", "Sub/three", "Sub/Deep/four"] {
+        let text = format!("# Call {name}\n\n{filler} Then the zebra migration report was mentioned.\n");
+        put(&e, &format!("Clients/Martin/{name}.md"), &text);
+    }
+    put(&e, "Clients/Martinez/five.md", "# Zebra migration report\n\nzebra migration report\n");
+    put(&e, "Clients/Martin/old.md", "---\narchived: true\n---\n# Old\n\nzebra migration report\n");
+    e.svc.semantic_sync().unwrap();
+
+    let query = "zebra migration report";
+    let sorted = |mut paths: Vec<String>| {
+        paths.sort_unstable();
+        paths
+    };
+    let folder_notes = [
+        "Clients/Martin/Sub/Deep/four.md",
+        "Clients/Martin/Sub/three.md",
+        "Clients/Martin/one.md",
+        "Clients/Martin/two.md",
+    ];
+    for mode in EVERY_MODE {
+        // The largest answer over the whole brain holds none of them.
+        let everywhere = search_within(&e, &e.admin, query, "", mode, 100);
+        assert_eq!(everywhere.len(), 100, "{mode:?}");
+        assert!(!everywhere.iter().any(|path| path.starts_with("Clients/Martin/")), "{mode:?}");
+
+        assert_eq!(sorted(search_within(&e, &e.admin, query, "Clients/Martin", mode, 20)), folder_notes);
+        let two = search_within(&e, &e.admin, query, "Clients/Martin", mode, 2);
+        assert_eq!(two.len(), 2, "{mode:?}");
+        assert!(two.iter().all(|path| path.starts_with("Clients/Martin/")), "{mode:?} {two:?}");
+        // The order inside the folder is the one of the whole brain.
+        let wide = search_within(&e, &e.admin, query, "Clients/Martin", mode, 20);
+        assert_eq!(two[..], wide[..2], "{mode:?}");
+
+        assert_eq!(
+            sorted(search_within(&e, &e.admin, query, " /Clients/Martin/Sub/ ", mode, 20)),
+            folder_notes[..2],
+            "{mode:?}"
+        );
+        assert_eq!(
+            search_within(&e, &e.admin, query, "Clients/Martinez", mode, 20),
+            ["Clients/Martinez/five.md"]
+        );
+        assert_eq!(search_within(&e, &e.admin, query, "Clients", mode, 20).len(), 5, "{mode:?}");
+        // Whole segments, case included; a note is not a folder.
+        for folder in ["Clients/Mart", "clients/martin", "Clients/Martin/one.md", "Nowhere"] {
+            assert!(search_within(&e, &e.admin, query, folder, mode, 20).is_empty(), "{mode:?} {folder}");
+        }
+    }
+
+    // Archived notes of the folder come back with the others when asked for.
+    for mode in [SearchMode::Keyword, SearchMode::Hybrid] {
+        let options = SearchOptions {
+            mode: Some(mode),
+            folder: "Clients/Martin",
+            include_archived: true,
+            ..SearchOptions::default()
+        };
+        let found = e.svc.search_within(&e.admin, &e.brain.id, query, &options).unwrap();
+        let mut expected: Vec<&str> = folder_notes.to_vec();
+        expected.push("Clients/Martin/old.md");
+        expected.sort_unstable();
+        assert_eq!(sorted(found.hits.into_iter().map(|h| h.path).collect()), expected, "{mode:?}");
+    }
+
+    // A path that cannot be one of a brain is refused, as everywhere else.
+    for folder in ["../Agency", "a//b", "Clients/.git"] {
+        let options = SearchOptions { folder, ..SearchOptions::default() };
+        let refused = e.svc.search_within(&e.admin, &e.brain.id, query, &options).unwrap_err();
+        assert_eq!(
+            (refused.kind, refused.code.as_str()),
+            (ErrorKind::Invalid, "error-path-invalid"),
+            "{folder}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_never_widens_what_the_caller_reads() {
+    let e = env();
+    put(&e, "Clients/Martin/a.md", "# A\n\nzebra migration report");
+    put(&e, "Clients/Martin/Private/b.md", "# B\n\nzebra migration report budget");
+    put(&e, "Clients/Leroux/c.md", "# C\n\nzebra migration report for Leroux");
+    put(&e, "Finance/d.md", "# D\n\nzebra migration report");
+    e.svc.semantic_sync().unwrap();
+    let query = "zebra migration report";
+
+    // Grants on folders: one read, with a hole in it.
+    let guest = user(&e.svc, "guest", Role::Guest);
+    e.svc.set_grant(&e.admin, &e.brain.id, "Clients", &guest.user_id, Level::Read).unwrap();
+    e.svc.set_grant(&e.admin, &e.brain.id, "Clients/Martin/Private", &guest.user_id, Level::None).unwrap();
+    // A client capped to one folder.
+    let capped = delegate(&e.admin, &e.brain, "Clients/Martin", Level::Read);
+
+    for mode in EVERY_MODE {
+        let sorted = |who: &Principal, folder: &str| {
+            let mut found = search_within(&e, who, query, folder, mode, 20);
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(sorted(&guest, ""), ["Clients/Leroux/c.md", "Clients/Martin/a.md"], "{mode:?}");
+        assert_eq!(sorted(&guest, "Clients/Martin"), ["Clients/Martin/a.md"], "{mode:?}");
+        assert_eq!(sorted(&capped, "Clients"), ["Clients/Martin/Private/b.md", "Clients/Martin/a.md"]);
+        assert_eq!(sorted(&capped, "Clients/Martin/Private"), ["Clients/Martin/Private/b.md"], "{mode:?}");
+
+        // A folder that exists and is hidden answers exactly like one that
+        // does not exist, and like one that holds no match.
+        for (who, hidden) in
+            [(&guest, "Clients/Martin/Private"), (&guest, "Finance"), (&capped, "Clients/Leroux")]
+        {
+            let answer = |folder: &str| {
+                let options = SearchOptions { mode: Some(mode), folder, ..SearchOptions::default() };
+                serde_json::to_value(e.svc.search_within(who, &e.brain.id, query, &options).unwrap()).unwrap()
+            };
+            assert_eq!(answer(hidden), answer("Nowhere"), "{mode:?} {hidden}");
+            assert_eq!(answer(hidden)["hits"], serde_json::json!([]), "{mode:?} {hidden}");
+        }
+    }
+    // No right on the brain: "not found", with or without a folder.
+    let stranger = user(&e.svc, "stranger", Role::Member);
+    let options = SearchOptions { folder: "Clients", ..SearchOptions::default() };
+    assert_eq!(
+        e.svc.search_within(&stranger, &e.brain.id, query, &options).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+}
+
+/// The index gained its folders with this version. One written before is
+/// recreated empty when opened (see the tests of `memex-search`) and fed
+/// again at the next request, folders included.
+#[test]
+fn an_index_recreated_empty_is_fed_again_with_its_folders() {
+    let e = env();
+    put(&e, "Clients/Martin/a.md", "# A\n\nzebra migration report");
+    put(&e, "Clients/Leroux/b.md", "# B\n\nzebra migration report");
+    let Env { dir, svc, brain, .. } = e;
+    drop(svc);
+    let index_dir = dir.path().join("index").join(&brain.id);
+    std::fs::write(index_dir.join("meta.json"), b"{ from another version").unwrap();
+
+    let svc = Service::open(dir.path()).unwrap();
+    let admin = user(&svc, "second", Role::Admin);
+    let options = SearchOptions { folder: "Clients/Martin", ..SearchOptions::default() };
+    let found = svc.search_within(&admin, &brain.id, "zebra", &options).unwrap();
+    assert_eq!(found.hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["Clients/Martin/a.md"]);
+    assert!(!memex_search::needs_rebuild(&index_dir));
+}

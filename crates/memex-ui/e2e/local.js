@@ -239,6 +239,17 @@ function named(endpoint, host, p) {
       assert(history.changes.length === 3, 'one entry per action: ' + history.changes.length);
     });
 
+    await test('local: search is limited to a folder, without a server', async () => {
+      const found = async (folder) => (await D.get(`/brains/${SLUG}/search?q=Plan&folder=${folder}`)).hits.map((h) => h.path);
+      assert(JSON.stringify(await found('Projets')) === '["Projets/Plan.md"]', 'found in its folder: ' + (await found('Projets')));
+      assert((await found('Ailleurs')).length === 0, 'and in no other');
+      await page.goto(`${url}/search?q=Plan&folder=Projets`);
+      await page.locator('.search-page [data-scope=folder] .name', { hasText: /^Projets$/ }).waitFor();
+      await page.locator('[data-list=hits] .hit .path', { hasText: 'Projets/Plan.md' }).waitFor();
+      await page.goto(`${url}/search?q=Plan&folder=Ailleurs`);
+      await page.locator('.search-page .empty').waitFor();
+    });
+
     await test('local: nothing is offered that needs a server', async () => {
       await page.goto(`${url}/b/${SLUG}`);
       await page.locator('[data-local-mode]', { hasText: T.badge }).waitFor();

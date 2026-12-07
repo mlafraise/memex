@@ -33,7 +33,7 @@ const REBUILD_MARK: &str = "memex.rebuild";
 
 /// Name of the registered analyzer. Bump the suffix whenever the analysis
 /// chain or the schema changes: the schema mismatch triggers a rebuild.
-const TOKENIZER: &str = "memex_fold_v2";
+const TOKENIZER: &str = "memex_fold_v3";
 /// Indexed (and stored) body is capped to keep huge files from bloating the index.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Tokens longer than this are neither indexed nor searched.
@@ -87,6 +87,37 @@ pub enum Scope {
     All,
 }
 
+/// Where a search looks: a [`Scope`], and optionally one folder of the
+/// brain with everything below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Within<'a> {
+    pub scope: Scope,
+    /// Normalized path of a folder (`Clients/Martin`); empty for the whole
+    /// brain. Compared segment by segment and case-sensitively, like paths
+    /// themselves: `a/b` holds `a/b/c.md` and neither `a/bc/x.md` nor
+    /// `A/b/c.md`.
+    pub folder: &'a str,
+}
+
+impl Scope {
+    /// This scope, restricted to `folder` and what is below it.
+    pub fn within(self, folder: &str) -> Within<'_> {
+        Within { scope: self, folder }
+    }
+}
+
+impl From<Scope> for Within<'_> {
+    fn from(scope: Scope) -> Self {
+        Within { scope, folder: "" }
+    }
+}
+
+/// The folders `path` is in, outermost first: `a` and `a/b` for
+/// `a/b/c.md`, none for a file at the root.
+fn ancestor_folders(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(move |(slash, _)| &path[..slash])
+}
+
 /// Terms of the `scope` field. A note is one document holding both
 /// [`SCOPE_LIVE`] and [`SCOPE_ALL`]; an archived note is one document
 /// without [`SCOPE_LIVE`]; a note with archived passages is two documents,
@@ -104,6 +135,9 @@ struct Fields {
     tags: Field,
     body: Field,
     scope: Field,
+    /// One term per folder the document is in (see [`ancestor_folders`]),
+    /// so that a search restricted to a folder is a term lookup.
+    folder: Field,
 }
 
 impl Fields {
@@ -126,6 +160,7 @@ fn build_schema() -> (Schema, Fields) {
         tags: builder.add_text_field("tags", text.clone()),
         body: builder.add_text_field("body", text.set_stored()),
         scope: builder.add_text_field("scope", STRING),
+        folder: builder.add_text_field("folder", STRING),
     };
     (builder.build(), fields)
 }
@@ -346,16 +381,20 @@ impl SearchIndex {
     /// [`SearchIndex::search`] in the given scope. With [`Scope::Live`] a
     /// note matches by its visible text only, and the excerpt is cut from
     /// it; with [`Scope::All`] archived notes and passages match too.
-    pub fn search_in(
+    ///
+    /// A [`Within`] with a folder restricts the query itself to the notes
+    /// of that folder: the best `limit` of them are returned however many
+    /// notes outside of it match better.
+    pub fn search_in<'a>(
         &self,
-        scope: Scope,
+        within: impl Into<Within<'a>>,
         query: &str,
         limit: usize,
         allow: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<Hit>> {
         let clauses = parse_query(query);
         let matcher = Matcher::new(&clauses);
-        self.collect(scope, &clauses, limit, allow, |path, score, doc| Hit {
+        self.collect(within.into(), &clauses, limit, allow, |path, score, doc| Hit {
             path: path.to_string(),
             title: self.stored(doc, self.fields.title).to_string(),
             snippet: make_snippet(self.stored(doc, self.fields.body), &matcher),
@@ -374,15 +413,16 @@ impl SearchIndex {
         self.search_ranked_in(Scope::Live, query, limit, allow)
     }
 
-    /// [`SearchIndex::search_ranked`] in the given scope.
-    pub fn search_ranked_in(
+    /// [`SearchIndex::search_ranked`] in the given scope and folder (see
+    /// [`SearchIndex::search_in`]).
+    pub fn search_ranked_in<'a>(
         &self,
-        scope: Scope,
+        within: impl Into<Within<'a>>,
         query: &str,
         limit: usize,
         allow: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<RankedHit>> {
-        self.collect(scope, &parse_query(query), limit, allow, |path, score, doc| RankedHit {
+        self.collect(within.into(), &parse_query(query), limit, allow, |path, score, doc| RankedHit {
             path: path.to_string(),
             title: self.stored(doc, self.fields.title).to_string(),
             score,
@@ -421,7 +461,7 @@ impl SearchIndex {
     /// allowed documents were turned into results.
     fn collect<T>(
         &self,
-        scope: Scope,
+        within: Within<'_>,
         clauses: &[Clause],
         limit: usize,
         allow: &dyn Fn(&str) -> bool,
@@ -430,7 +470,7 @@ impl SearchIndex {
         if limit == 0 || clauses.is_empty() {
             return Ok(Vec::new());
         }
-        let tantivy_query = self.build_query(scope, clauses);
+        let tantivy_query = self.build_query(within, clauses);
         let searcher = self.reader.searcher();
 
         let mut hits = Vec::new();
@@ -497,6 +537,9 @@ impl SearchIndex {
             for scope in scopes {
                 doc.add_text(f.scope, scope);
             }
+            for folder in ancestor_folders(path) {
+                doc.add_text(f.folder, folder);
+            }
             doc
         };
         writer.delete_term(Term::from_field_text(f.path, path));
@@ -520,16 +563,22 @@ impl SearchIndex {
         }
     }
 
-    fn build_query(&self, scope: Scope, clauses: &[Clause]) -> Box<dyn Query> {
+    fn build_query(&self, within: Within<'_>, clauses: &[Clause]) -> Box<dyn Query> {
         let mut all: Vec<Box<dyn Query>> = clauses.iter().map(|clause| self.clause_query(clause)).collect();
-        let scope = match scope {
+        let scope = match within.scope {
             Scope::Live => SCOPE_LIVE,
             Scope::All => SCOPE_ALL,
         };
-        let in_scope =
-            TermQuery::new(Term::from_field_text(self.fields.scope, scope), IndexRecordOption::Basic);
-        // A filter: it must not weigh in the score.
-        all.push(Box::new(ConstScoreQuery::new(Box::new(in_scope), 0.0)));
+        // Filters: they must not weigh in the score.
+        let mut filter = |field: Field, value: &str| {
+            let term = TermQuery::new(Term::from_field_text(field, value), IndexRecordOption::Basic);
+            all.push(Box::new(ConstScoreQuery::new(Box::new(term), 0.0)));
+        };
+        filter(self.fields.scope, scope);
+        let folder = within.folder.trim_matches('/');
+        if !folder.is_empty() {
+            filter(self.fields.folder, folder);
+        }
         Box::new(BooleanQuery::intersection(all))
     }
 

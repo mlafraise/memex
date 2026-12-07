@@ -118,6 +118,39 @@ async fn local_mode_works_without_a_server() {
 /// note or a passage, "superseded by" and the notes to sort are answered
 /// here, and the state is in the file on the disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_searches_a_folder() {
+    let device = local_device().await;
+    new_brain(&device, "Notes").await;
+    for i in 0..30 {
+        let path = format!("Archive/{i:02}.md");
+        assert_eq!(device.api_put("notes", &path, "# Quokka\n\nquokka quokka\n").await, StatusCode::OK);
+    }
+    let text = "# Call\n\nA long call about invoices and holidays, and one quokka.\n";
+    assert_eq!(device.api_put("notes", "Clients/Martin/call.md", text).await, StatusCode::OK);
+    assert_eq!(device.api_put("notes", "Clients/Martinez/call.md", "quokka").await, StatusCode::OK);
+    let hits = |found: &Value| -> Vec<String> {
+        found["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap().to_string()).collect()
+    };
+
+    // The default answer of the whole brain does not reach the note.
+    let (_, found) = device.get("/brains/notes/search?q=quokka").await;
+    assert_eq!(found["hits"].as_array().unwrap().len(), 20);
+    assert!(!hits(&found).contains(&"Clients/Martin/call.md".to_string()), "{found}");
+    let (status, found) = device.get("/brains/notes/search?q=quokka&folder=Clients/Martin").await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(hits(&found), ["Clients/Martin/call.md"]);
+    let (_, found) = device.get("/brains/notes/search?q=quokka&folder=Nowhere").await;
+    assert_eq!(found["hits"], json!([]));
+    // A note written on disk, outside the app, is found in its folder too.
+    device.write("notes", "Clients/Martin/Sub/disk.md", "# Disk\n\nquokka\n");
+    eventually("the note written on disk to be indexed", || async {
+        let (_, found) = device.get("/brains/notes/search?q=quokka&folder=Clients/Martin/Sub").await;
+        hits(&found) == ["Clients/Martin/Sub/disk.md"]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_mode_archives_like_a_server() {
     let device = local_device().await;
     new_brain(&device, "Notes").await;

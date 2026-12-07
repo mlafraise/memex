@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use memex_core::Error;
-use memex_service::{SearchMode, SemanticStatus, Service};
+use memex_service::{SearchMode, SearchOptions, SemanticStatus, Service};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -26,6 +26,8 @@ pub struct SearchQuery {
     mode: Option<String>,
     /// Also search archived notes and passages.
     include_archived: Option<String>,
+    /// Only search this folder and below it; empty for the whole brain.
+    folder: Option<String>,
 }
 
 /// `GET /brains/{brain}/search`: keyword, semantic or hybrid.
@@ -44,7 +46,15 @@ pub async fn search(
     };
     let include = super::brains::flag(q.include_archived.as_deref());
     let results = state
-        .run(move |svc| svc.search_in(&caller.principal, &brain, &q.q, q.limit.unwrap_or(20), mode, include))
+        .run(move |svc| {
+            let options = SearchOptions {
+                limit: q.limit.unwrap_or(20),
+                mode,
+                include_archived: include,
+                folder: q.folder.as_deref().unwrap_or(""),
+            };
+            svc.search_within(&caller.principal, &brain, &q.q, &options)
+        })
         .await?;
     Ok(Json(json!(results)))
 }

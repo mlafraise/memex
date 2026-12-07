@@ -5,6 +5,7 @@ use crate::components::icons::icon;
 use crate::components::popover::{clamp_position, Popover};
 use crate::i18n::{t, ta, tr, tu, tua};
 use crate::logic::paths;
+use crate::logic::search::search_url;
 use crate::logic::tree::{self, Row};
 use crate::logic::types::Level;
 use crate::state::{app, nav, url_for, AppState, ContextMenu, Modal};
@@ -552,7 +553,7 @@ pub fn TreeMenu() -> impl IntoView {
         };
         let write = level.can_write();
         let owner = level >= Level::Owner;
-        let (x, y) = clamp_position(menu.x, menu.y, 210, if menu.is_dir { 300 } else { 320 });
+        let (x, y) = clamp_position(menu.x, menu.y, 210, if menu.is_dir { 332 } else { 320 });
         let slug = state.slug.get_untracked();
         let link = format!("{}{}", util::origin(), url_for(&slug, &path));
         let download = format!("{}?download=1", api::file_url(&slug, &path));
@@ -575,6 +576,12 @@ pub fn TreeMenu() -> impl IntoView {
                 {(!is_root).then(|| item("file", "ui-open", false, Box::new(move || state.go(&p.get_value()))))}
                 {(!menu.is_dir).then(|| item("history", "ui-history", false, Box::new(move || {
                     nav(&crate::pages::history::history_url(&state.slug.get_untracked(), &p.get_value(), None, None));
+                })))}
+                {(menu.is_dir && !is_root).then(|| item("search", "ui-search-in-folder", false, Box::new(move || {
+                    // From the search page, the words already typed are kept.
+                    let (at, search) = state.route.get_untracked();
+                    let typed = if at.trim_end_matches('/') == "/search" { util::query_param(&search, "q") } else { None };
+                    nav(&search_url(typed.as_deref().unwrap_or_default(), &p.get_value()));
                 })))}
                 {(menu.is_dir && write).then(|| {
                     view! {

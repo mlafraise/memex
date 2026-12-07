@@ -161,17 +161,38 @@ pub(crate) fn searchable_text<'a>(path: &str, text: std::borrow::Cow<'a, str>) -
     }
 }
 
+/// The folder a search is asked to stay in, as paths are stored: slashes
+/// around it are dropped, and a path that could not be one of a brain is
+/// refused. Empty for the whole brain.
+pub(crate) fn search_folder(folder: &str) -> Result<NotePath> {
+    NotePath::parse(folder.trim())
+}
+
+/// True when the file at `path` is in `folder` or below it. Whole segments
+/// are compared, case included, as everywhere paths are: `a/b` holds
+/// `a/b/c.md` and neither `a/bc/x.md` nor `A/b/c.md`. The empty folder is
+/// the whole brain.
+pub(crate) fn in_folder(folder: &str, path: &str) -> bool {
+    folder.is_empty() || path.strip_prefix(folder).is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
 impl Service {
-    /// The filter of a search: notes the caller can read and, unless
-    /// archived ones are asked for, that are not archived.
+    /// The filter of a search: notes of `folder` (see [`in_folder`]) the
+    /// caller can read and, unless archived ones are asked for, that are
+    /// not archived.
     pub(crate) fn searchable<'a>(
         &self,
         brain: &Brain,
         access: &'a Access,
         include_archived: bool,
+        folder: &'a str,
     ) -> Result<impl Fn(&str) -> bool + 'a> {
         let archived = if include_archived { None } else { Some(self.archived_notes(brain)?) };
-        Ok(move |path: &str| access.can_read(path) && archived.as_ref().is_none_or(|set| !set.contains(path)))
+        Ok(move |path: &str| {
+            in_folder(folder, path)
+                && access.can_read(path)
+                && archived.as_ref().is_none_or(|set| !set.contains(path))
+        })
     }
 
     /// Paths of the notes of `brain` that are archived or replaced by

@@ -348,6 +348,45 @@ text of a note on its own, and nothing is archived without someone asking.
   emptied and filled again the first time its brain is opened; an encrypted
   one already was, when unlocked.
 
+## Search in a folder
+
+In a large brain, a client that searched everything and then kept the
+results of one folder could be left with nothing: the notes it wanted were
+beyond the top of the whole brain. Search therefore takes a `folder`.
+
+- **The folder restricts the candidates, not the answer.** Filtering the
+  best N of the whole brain is what failed. The full-text query carries the
+  folder as one more required term, and the vector scan skips the notes
+  outside of it before comparing anything, so the limit, the fusion depth
+  and the token budget of the AI search are all filled from the folder.
+- **The index holds the folders of each note.** One field, one exact term
+  per ancestor (`a` and `a/b` for `a/b/c.md`), neither tokenized nor stored.
+  The alternatives were a prefix or regular-expression query on the path,
+  which walks the term dictionary and needs care at segment boundaries, and
+  tantivy's facets, a second notion of path with its own encoding. Exact
+  terms make a folder a posting-list lookup and get segments and case right
+  by construction: `a/b` cannot match `a/bc`. The filter has a constant
+  score of zero, so a note scores the same with or without it.
+- **Vectors need no new storage.** They are scanned in memory per brain,
+  and the scan already skipped notes the caller cannot read; the folder is
+  one more condition of that test.
+- **The index is rebuilt once.** Adding the field changes its format, as
+  the archived state did: an index of an older version is emptied and
+  filled again the first time its brain is opened (an encrypted one when it
+  is unlocked, with its key proven first).
+- **An unknown folder is an empty answer, not an error.** `list_directory`
+  says "not found" for a folder that does not exist and for one the caller
+  cannot see alike; a search says "no result" for both, and for a folder
+  that holds no match. Either way nothing tells a hidden folder from a
+  missing one. Only a value that cannot be a path at all is refused.
+- **Paths are compared as they are stored**: case-sensitive, whole
+  segments, without Unicode normalization. A folder matches under the
+  spelling the tree shows.
+- **In the web app the folder is in the address** of the search page
+  (`/search?q=…&folder=…`) and shown as a chip that can be removed; it is
+  set from the menu of a folder. A scoped search can be reloaded and
+  bookmarked, and typing never drops the scope silently.
+
 ## Sync
 
 - **Archiving needs nothing from the protocol.** An archived note or passage

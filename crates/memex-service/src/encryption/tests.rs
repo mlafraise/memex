@@ -724,3 +724,44 @@ fn archiving_works_and_leaves_no_trace_of_what_is_read() {
         assert_eq!(places(e.dir.path(), marker), Vec::<String>::new(), "{marker} is readable");
     }
 }
+
+#[test]
+fn a_folder_is_searched_in_an_encrypted_brain_and_its_name_stays_off_the_disk() {
+    use crate::semantic::{SearchMode, SearchOptions, SETTING_ENABLED};
+    use memex_embed::testing::HashEmbedder;
+    use memex_embed::Embedder;
+    let e = env();
+    let svc = &e.svc;
+    let embedder: std::sync::Arc<dyn Embedder> = std::sync::Arc::new(HashEmbedder::new("hash-v1", 256));
+    svc.semantic_configure(|c| c.embedder = Some(embedder));
+    svc.store.set_setting(SETTING_ENABLED, "true").unwrap();
+    let brain = svc.create_brain_with(&e.owner, "Secret plans", true).unwrap();
+    let inside = format!("{FOLDER}/Deep/{NAME}.md");
+    put(svc, &e.owner, &brain, &inside, "# Launch\n\nThe rocket leaves in spring.\n");
+    put(svc, &e.owner, &brain, "Elsewhere/other.md", "# Rocket\n\nrocket rocket rocket\n");
+    svc.semantic_sync().unwrap();
+
+    let found = |svc: &Service, folder: &str, mode: SearchMode| -> Vec<String> {
+        let options = SearchOptions { mode: Some(mode), folder, ..SearchOptions::default() };
+        let results = svc.search_within(&e.owner, &brain.id, "rocket", &options).unwrap();
+        assert_eq!(results.mode, mode);
+        results.hits.into_iter().map(|h| h.path).collect()
+    };
+    for mode in [SearchMode::Keyword, SearchMode::Semantic, SearchMode::Hybrid] {
+        assert_eq!(found(svc, "", mode).len(), 2, "{mode:?}");
+        assert_eq!(found(svc, FOLDER, mode), [inside.as_str()], "{mode:?}");
+        assert_eq!(found(svc, &format!("{FOLDER}/Deep"), mode), [inside.as_str()], "{mode:?}");
+        assert!(found(svc, "Nowhere", mode).is_empty(), "{mode:?}");
+    }
+    let options = crate::RetrieveOptions { folder: FOLDER, ..Default::default() };
+    let retrieved = svc.retrieve(&e.owner, &brain.id, "rocket", &options).unwrap();
+    assert_eq!(retrieved.results.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), [inside.as_str()]);
+
+    // The folders of a note are terms of the index: encrypted like the rest.
+    drop(e.svc);
+    for marker in [FOLDER, NAME] {
+        assert_eq!(places(e.dir.path(), marker), Vec::<String>::new());
+    }
+    let svc = Service::open(e.dir.path()).unwrap();
+    assert_eq!(found(&svc, FOLDER, SearchMode::Keyword), [inside]);
+}

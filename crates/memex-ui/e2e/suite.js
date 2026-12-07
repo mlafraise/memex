@@ -295,6 +295,67 @@ const { test, watch, newContext, api, row, menuItem, contextMenu, saved, mode, s
     }
   });
 
+  await test('search in a folder: from the menu of a folder, a removable chip, kept in the address', async () => {
+    const IN = 'Clients/Boulangerie Martin/okapi.md';
+    const OUT = 'Projets/okapi.md';
+    await A.write(SLUG, IN, '# Okapi du client\n\nUn okapi.\n');
+    await A.write(SLUG, OUT, '# Okapi du projet\n\nUn okapi.\n');
+    const hits = async () => (await admin.locator('[data-list=hits] .hit .path').allInnerTexts()).sort();
+    const shows = (expected, what) => eventually(async () => JSON.stringify(await hits()) === JSON.stringify(expected), what);
+    const scope = admin.locator('.search-page [data-scope=folder]');
+    const at = () => new URL(admin.url());
+
+    // The whole brain first: both notes.
+    await admin.goto(`${BASE}/search?q=okapi`);
+    await shows([IN, OUT], 'both notes in the whole brain');
+    assert((await scope.count()) === 0, 'no chip without a folder');
+
+    // From the menu of a folder, while on the search page: the words stay.
+    await contextMenu(admin, 'Clients', M.searchHere);
+    await admin.waitForURL((u) => u.pathname === '/search' && u.searchParams.get('folder') === 'Clients');
+    await scope.locator('.name', { hasText: /^Clients$/ }).waitFor();
+    await shows([IN], 'only the note of the folder');
+    assert(at().searchParams.get('q') === 'okapi', 'the query is kept: ' + admin.url());
+    await shot(admin, 'search-folder');
+
+    // The scope is in the address: a reload keeps it, and typing does too.
+    await admin.reload();
+    await scope.waitFor();
+    await shows([IN], 'still limited after a reload');
+    await admin.locator('.search-page input').fill('okapi projet');
+    await admin.locator('.search-page .empty').waitFor();
+    await admin.waitForURL((u) => u.searchParams.get('q') === 'okapi projet' && u.searchParams.get('folder') === 'Clients');
+    // A sub-folder with a space in its name, straight from an address.
+    await admin.goto(`${BASE}/search?q=okapi&folder=${enc('Clients/Boulangerie Martin')}`);
+    await scope.locator('.name', { hasText: 'Clients/Boulangerie Martin' }).waitFor();
+    await shows([IN], 'the sub-folder is searched');
+    await admin.goto(`${BASE}/search?q=okapi&folder=Finance`);
+    await admin.locator('.search-page .empty').waitFor();
+
+    // Removing the chip searches the whole brain again.
+    await scope.locator('[data-action=clear-folder]').click();
+    await shows([IN, OUT], 'both notes again');
+    assert((await scope.count()) === 0, 'the chip is gone');
+    await admin.waitForURL((u) => u.pathname === '/search' && !u.searchParams.has('folder') && u.searchParams.get('q') === 'okapi');
+
+    // From the page of a folder, through its "more actions" menu.
+    await admin.goto(`${BASE}/b/${SLUG}/Projets`);
+    await admin.locator('.folder .note-head .icon-btn[aria-haspopup=menu]').click();
+    await (await menuItem(admin, M.searchHere)).click();
+    await admin.waitForURL((u) => u.pathname === '/search' && u.searchParams.get('folder') === 'Projets');
+    await scope.locator('.name', { hasText: /^Projets$/ }).waitFor();
+    await admin.locator('.search-page input').fill('okapi');
+    await shows([OUT], 'only the note of the other folder');
+    // The root has no such entry: it is the whole brain.
+    await admin.locator('.tree').click({ button: 'right', position: { x: 5, y: (await admin.locator('.tree').boundingBox()).height - 5 } });
+    await admin.locator('.menu').waitFor();
+    assert((await (await menuItem(admin, M.searchHere)).count()) === 0, 'no "search in this folder" on the root');
+    await admin.keyboard.press('Escape');
+
+    await A.del(`/brains/${SLUG}/files/${enc(IN)}`);
+    await A.del(`/brains/${SLUG}/files/${enc(OUT)}`);
+  });
+
   await test('graph: renders on a canvas, hover highlights, click opens the note', async () => {
     await admin.goto(`${BASE}/b/${SLUG}/graph`);
     const canvas = admin.locator('.graph canvas');

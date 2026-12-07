@@ -35,7 +35,7 @@ pub use maintenance::{ReconcileReport, SyncedChange};
 pub use quota::{OwnedBrain, Usage};
 pub use reads::READ_FLUSH_SECS;
 pub use retrieve::{Neighbor, Passage, Retrieval, RetrieveOptions};
-pub use semantic::{SearchHit, SearchMode, SearchResults, SemanticHit, SemanticStatus};
+pub use semantic::{SearchHit, SearchMode, SearchOptions, SearchResults, SemanticHit, SemanticStatus};
 
 use memex_core::perm::Access;
 use memex_core::{Brain, Error, Principal, Result};

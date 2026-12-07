@@ -830,3 +830,180 @@ fn an_index_recreated_empty_asks_to_be_fed() {
     SearchIndex::open(dir.path()).unwrap();
     assert!(!needs_rebuild(dir.path()));
 }
+
+fn paths_within(index: &SearchIndex, folder: &str, query: &str) -> Vec<String> {
+    sorted(
+        index
+            .search_in(Scope::Live.within(folder), query, 50, &all)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.path)
+            .collect(),
+    )
+}
+
+#[test]
+fn ancestor_folders_are_whole_segments() {
+    let folders = |path| ancestor_folders(path).collect::<Vec<_>>();
+    assert!(folders("a.md").is_empty());
+    assert_eq!(folders("a/b.md"), ["a"]);
+    assert_eq!(folders("Clients/Martin/2024/brief.md"), ["Clients", "Clients/Martin", "Clients/Martin/2024"]);
+}
+
+#[test]
+fn a_folder_restricts_the_search_to_what_is_below_it() {
+    let (_dir, index) = new_index();
+    for path in
+        ["root.md", "a/one.md", "a/b/two.md", "a/b/c/three.md", "a/bc/four.md", "A/b/five.md", "b/six.md"]
+    {
+        index.upsert(path, "zanzibar").unwrap();
+    }
+    assert_eq!(paths_within(&index, "", "zanzibar").len(), 7);
+    assert_eq!(
+        paths_within(&index, "a", "zanzibar"),
+        ["a/b/c/three.md", "a/b/two.md", "a/bc/four.md", "a/one.md"]
+    );
+    // Whole segments: `a/b` is not a prefix of `a/bc`. Case matters, as it
+    // does for paths.
+    assert_eq!(paths_within(&index, "a/b", "zanzibar"), ["a/b/c/three.md", "a/b/two.md"]);
+    assert_eq!(paths_within(&index, "A/b", "zanzibar"), ["A/b/five.md"]);
+    assert_eq!(paths_within(&index, "a/b/c", "zanzibar"), ["a/b/c/three.md"]);
+    // Slashes around the folder mean nothing.
+    assert_eq!(paths_within(&index, "/a/b/", "zanzibar"), ["a/b/c/three.md", "a/b/two.md"]);
+    // A folder that does not exist, part of a name, and a file hold nothing.
+    for folder in ["missing", "a/b/c/d", "a/one.md", "a/b/tw", "c"] {
+        assert!(paths_within(&index, folder, "zanzibar").is_empty(), "{folder}");
+    }
+    // A note that moves out of the folder leaves it.
+    index.remove("a/b/two.md").unwrap();
+    index.upsert("b/two.md", "zanzibar").unwrap();
+    assert_eq!(paths_within(&index, "a/b", "zanzibar"), ["a/b/c/three.md"]);
+    assert_eq!(paths_within(&index, "b", "zanzibar"), ["b/six.md", "b/two.md"]);
+}
+
+/// The folder is part of the query, not a filter on its best results: notes
+/// of the folder that hundreds of others outrank still fill the limit, and
+/// nothing outside the folder is even looked at.
+#[test]
+fn a_folder_is_searched_on_its_own_however_low_its_notes_rank() {
+    let (_dir, index) = new_index();
+    let mut docs: Vec<(String, String)> = (0..400)
+        .map(|i| {
+            (format!("Archive/{i:03}.md"), "# Zanzibar\nzanzibar zanzibar zanzibar zanzibar".to_string())
+        })
+        .collect();
+    let filler = "lorem ipsum dolor sit amet ".repeat(40);
+    for name in ["one", "two", "three"] {
+        docs.push((format!("Clients/Martin/{name}.md"), format!("# {name}\n{filler} zanzibar")));
+    }
+    index.upsert_many(&docs).unwrap();
+
+    // In the whole brain the three notes come after the 400 others.
+    let everywhere = index.search_ranked("zanzibar", 400, &all).unwrap();
+    assert_eq!(everywhere.len(), 400);
+    assert!(everywhere.iter().all(|hit| hit.path.starts_with("Archive/")));
+
+    let looked_at = std::sync::Mutex::new(Vec::new());
+    let allow = |path: &str| {
+        looked_at.lock().unwrap().push(path.to_string());
+        true
+    };
+    let found = index.search_ranked_in(Scope::Live.within("Clients/Martin"), "zanzibar", 2, &allow).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|hit| hit.path.starts_with("Clients/Martin/")), "{found:?}");
+    assert!(looked_at.lock().unwrap().iter().all(|path| path.starts_with("Clients/Martin/")));
+    assert_eq!(paths_within(&index, "Clients", "zanzibar").len(), 3);
+}
+
+#[test]
+fn a_folder_does_not_change_the_scores() {
+    let (_dir, index) = new_index();
+    index.upsert("a/one.md", "alpha beta").unwrap();
+    index.upsert("a/two.md", "alpha alpha gamma").unwrap();
+    index.upsert("b/three.md", "alpha").unwrap();
+    let everywhere = index.search_ranked("alpha", 10, &all).unwrap();
+    let inside = index.search_ranked_in(Scope::Live.within("a"), "alpha", 10, &all).unwrap();
+    let expected: Vec<RankedHit> = everywhere.into_iter().filter(|hit| hit.path.starts_with("a/")).collect();
+    assert_eq!(inside, expected);
+    assert_eq!(inside.len(), 2);
+}
+
+#[test]
+fn a_folder_combines_with_the_archived_scope() {
+    let (_dir, index) = new_index();
+    index.upsert("a/live.md", "zanzibar").unwrap();
+    index.upsert("a/old.md", "---\narchived: true\n---\nzanzibar").unwrap();
+    index.upsert("b/old.md", "---\narchived: true\n---\nzanzibar").unwrap();
+    let note = format!("kept\n{}\nzanzibar\n{}\n", memex_archive::START_MARKER, memex_archive::END_MARKER);
+    index.upsert("a/part.md", &note).unwrap();
+    assert_eq!(paths_within(&index, "a", "zanzibar"), ["a/live.md"]);
+    let all_of_a: Vec<String> = index
+        .search_in(Scope::All.within("a"), "zanzibar", 50, &all)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.path)
+        .collect();
+    assert_eq!(sorted(all_of_a), ["a/live.md", "a/old.md", "a/part.md"]);
+}
+
+/// The schema of the previous version, which had no `folder` field.
+fn index_of_the_previous_version(directory: impl Into<Box<dyn Directory>>) {
+    let indexing = TextFieldIndexing::default()
+        .set_tokenizer("memex_fold_v2")
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let text = TextOptions::default().set_indexing_options(indexing);
+    let mut builder = Schema::builder();
+    let path = builder.add_text_field("path", STRING | STORED);
+    builder.add_text_field("path_text", text.clone());
+    builder.add_text_field("title", text.clone().set_stored());
+    builder.add_text_field("tags", text.clone());
+    let body = builder.add_text_field("body", text.set_stored());
+    let scope = builder.add_text_field("scope", STRING);
+    let old = Index::builder().schema(builder.build()).open_or_create(directory).unwrap();
+    old.tokenizers().register("memex_fold_v2", analyzer());
+    let mut writer: IndexWriter = old.writer(20_000_000).unwrap();
+    let mut doc = TantivyDocument::default();
+    doc.add_text(path, "a/old.md");
+    doc.add_text(body, "zanzibar");
+    doc.add_text(scope, "live");
+    doc.add_text(scope, "all");
+    writer.add_document(doc).unwrap();
+    writer.commit().unwrap();
+}
+
+#[test]
+fn an_index_without_folders_is_recreated_and_asks_to_be_fed() {
+    let dir = TempDir::new().unwrap();
+    index_of_the_previous_version(MmapDirectory::open(dir.path()).unwrap());
+    let index = SearchIndex::open(dir.path()).unwrap();
+    assert!(index.is_empty());
+    assert!(needs_rebuild(dir.path()));
+    index.upsert("a/old.md", "zanzibar").unwrap();
+    mark_rebuilt(dir.path()).unwrap();
+    assert_eq!(paths_within(&index, "a", "zanzibar"), ["a/old.md"]);
+    drop(index);
+    let index = SearchIndex::open(dir.path()).unwrap();
+    assert!(!needs_rebuild(dir.path()));
+    assert_eq!(paths_within(&index, "a", "zanzibar"), ["a/old.md"]);
+}
+
+#[test]
+fn an_encrypted_index_without_folders_is_recreated_with_its_key_only() {
+    let dir = TempDir::new().unwrap();
+    let key = StreamKey::new(&[7; 32]);
+    // An encrypted index of the previous version, fed and trusted.
+    let encrypted = EncryptedDirectory::new(MmapDirectory::open(dir.path()).unwrap(), key.clone());
+    encrypted.atomic_write(Path::new(KEY_CHECK), KEY_CHECK_VALUE).unwrap();
+    index_of_the_previous_version(encrypted);
+    assert!(!needs_rebuild(dir.path()));
+
+    // Another key changes nothing.
+    assert!(SearchIndex::open_encrypted(dir.path(), StreamKey::new(&[8; 32])).is_err());
+    assert!(!needs_rebuild(dir.path()));
+
+    let index = SearchIndex::open_encrypted(dir.path(), key).unwrap();
+    assert!(index.is_empty());
+    assert!(needs_rebuild(dir.path()));
+    index.upsert("a/new.md", "zanzibar").unwrap();
+    assert_eq!(paths_within(&index, "a", "zanzibar"), ["a/new.md"]);
+}
