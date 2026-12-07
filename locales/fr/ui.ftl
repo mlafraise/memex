@@ -833,3 +833,54 @@ ui-move-done = « { $brain } » a été copié vers { $space }.
 ui-move-done-moved = « { $brain } » a été déplacé vers { $space }.
 ui-move-done-hint = Chaque fichier a été vérifié.
 ui-move-failed = « { $brain } » n’a pas pu être copié vers { $space }.
+
+# --- Oubli doux ---
+ui-archive = Archiver
+ui-archived = Archivée
+ui-restore = Rétablir
+ui-restore-note = Sortir des archives
+ui-archived-show = Afficher les notes archivées
+ui-archived-hide = Masquer les notes archivées
+ui-note-archived = Cette note est archivée. Elle reste ici, mais la recherche et le graphe ne la montrent plus.
+ui-toast-archived = { $n ->
+    [one] Note archivée. Rien n’a été supprimé.
+   *[other] { $n } notes archivées. Rien n’a été supprimé.
+}
+ui-toast-restored = { $n ->
+    [one] Note rétablie.
+   *[other] { $n } notes rétablies.
+}
+ui-supersede = Remplacée par…
+ui-supersede-title = Quelle note remplace « { $name } » ?
+ui-supersede-hint = L’ancienne note reste ici. La recherche ne la montre plus, et la personne qui l’ouvre est renvoyée vers la nouvelle.
+ui-supersede-none = Aucune autre note.
+ui-supersede-confirm = Marquer comme remplacée
+ui-toast-superseded = Marquée comme remplacée.
+ui-superseded-by = Cette note a été remplacée par
+ui-superseded-by-missing = Cette note a été remplacée par « { $name } », qui n’est pas ici.
+ui-filter-notes = Filtrer les notes
+ui-archived-passage = Passage archivé
+ui-archive-selection = Archiver les lignes sélectionnées, ou les rétablir (sur un titre : toute sa section)
+ui-passage-archived = Passage archivé. Il reste dans la note.
+ui-passage-restored = Passage rétabli.
+ui-search-include-archived = Inclure les notes et passages archivés
+ui-graph-include-archived = Notes archivées
+ui-graph-include-archived-hint = Afficher aussi les notes archivées et leurs liens
+ui-to-sort = À trier
+ui-to-sort-hint = Les notes que personne n’a modifiées ni ouvertes depuis { $days } jours. Archive ce qui n’est plus d’actualité : rien n’est supprimé, et rien n’est archivé à ta place.
+ui-to-sort-hint-encrypted = Les notes que personne n’a modifiées depuis { $days } jours. Ce brain est chiffré : Memex n’enregistre pas quelles notes sont ouvertes. Archive ce qui n’est plus d’actualité : rien n’est supprimé.
+ui-to-sort-none = Rien à trier.
+ui-to-sort-pick = Sélectionner « { $name } »
+ui-to-sort-modified = modifiée { $when }
+ui-to-sort-read = ouverte { $when } ({ $n }×)
+ui-to-sort-never-read = aucune ouverture enregistrée
+ui-to-sort-count = { $n ->
+    [one] 1 note
+   *[other] { $n } notes
+} · { $picked } sélectionnée(s)
+ui-to-sort-more = { $n ->
+    [one] Et 1 de plus.
+   *[other] Et { $n } de plus.
+}
+ui-select-all = Tout sélectionner
+ui-archive-selected = Archiver la sélection ({ $n })

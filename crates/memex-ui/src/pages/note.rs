@@ -6,6 +6,7 @@ use crate::components::editor::Editor;
 use crate::components::icons::icon;
 use crate::components::ui::{Empty, Skeleton};
 use crate::i18n::{t, ta, tr, tu, tua};
+use crate::logic::archive::Shelved;
 use crate::logic::frontmatter::{self, Display, FrontMatter};
 use crate::logic::markdown::{self, RenderCtx};
 use crate::logic::paths::{self, FileKind};
@@ -250,7 +251,14 @@ struct Rendered {
     html: String,
 }
 
-fn render_note(source: &str, slug: &str, path: &str, resolver: &Resolver, editable: bool) -> Rendered {
+fn render_note(
+    source: &str,
+    slug: &str,
+    path: &str,
+    resolver: &Resolver,
+    editable: bool,
+    labels: &markdown::ArchivedLabels,
+) -> Rendered {
     let (front, body_at) = frontmatter::split(source);
     let body = &source[body_at..];
     let (title, skip) = match markdown::leading_title(body) {
@@ -258,7 +266,7 @@ fn render_note(source: &str, slug: &str, path: &str, resolver: &Resolver, editab
         None => (None, 0),
     };
     let ctx = RenderCtx { brain: slug, note_path: path, resolver, offset: body_at + skip, editable };
-    Rendered { title, front, html: markdown::render(&body[skip..], &ctx) }
+    Rendered { title, front, html: markdown::render_with(&body[skip..], &ctx, labels) }
 }
 
 #[derive(Clone, PartialEq)]
@@ -475,8 +483,54 @@ pub fn NoteView(path: String) -> impl IntoView {
         }
     };
 
+    // An archive action of its own: one entry of the history, then the
+    // note as the server has it.
+    let archive_call = move |route: &'static str, body: serde_json::Value, done: &'static str| {
+        let (s, p) = (slug.get_value(), path.get_value());
+        spawn_local(async move {
+            let url = format!("/brains/{}{route}", paths::encode_segment(&s));
+            match api::exec("POST", &url, Some(&body)).await {
+                Ok(()) => {
+                    state.success(tua(done, &[("n", "1")]));
+                    if let Ok(loaded) = api::read_text(&s, &p, None).await {
+                        if dirty.try_get_untracked() == Some(false) {
+                            text.set(loaded.text);
+                            remote_rev.update(|n| *n += 1);
+                            hash.set(loaded.hash);
+                        }
+                    }
+                    state.load_tree().await;
+                }
+                Err(e) => state.error(&e),
+            }
+        });
+    };
+    let restore_note = move |_| {
+        archive_call(
+            "/archive",
+            serde_json::json!({ "paths": [path.get_value()], "archived": false }),
+            "ui-toast-restored",
+        );
+    };
+
     let on_md_click = move |e: web_sys::MouseEvent| {
         let Some(target) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        if let Some(off) = target.get_attribute("data-restore").and_then(|o| o.parse::<usize>().ok()) {
+            e.prevent_default();
+            if dirty.get_untracked() || saving.get_untracked() {
+                state.info(tu("ui-saving"));
+                return;
+            }
+            let line = text.with_untracked(|src| memex_archive::line_of(src, off)) + 1;
+            let body = serde_json::json!({
+                "path": path.get_value(),
+                "archived": false,
+                "lines": [line, line],
+                "if_match": hash.get_untracked(),
+            });
+            archive_call("/archive/passage", body, "ui-passage-restored");
+            return;
+        }
         if let Ok(input) = target.clone().dyn_into::<web_sys::HtmlInputElement>() {
             if let Some(off) = input.get_attribute("data-off").and_then(|o| o.parse::<usize>().ok()) {
                 if !can_write.get_untracked() {
@@ -510,8 +564,21 @@ pub fn NoteView(path: String) -> impl IntoView {
 
     let rendered = Memo::new(move |_| {
         let editable = can_write.get();
-        text.with(|src| render_note(src, &slug.get_value(), &path.get_value(), &resolver.get(), editable))
+        let (title, restore) = (t("ui-archived-passage"), t("ui-restore"));
+        let labels = markdown::ArchivedLabels { title: &title, restore: &restore };
+        text.with(|src| {
+            render_note(src, &slug.get_value(), &path.get_value(), &resolver.get(), editable, &labels)
+        })
     });
+
+    // How the note says it is outdated, and what replaces it.
+    let shelved = Memo::new(move |_| text.with(|src| Shelved::of(src)));
+    let replaced_by = Memo::new(move |_| {
+        let target = shelved.get().superseded_by?;
+        let from = path.get_value();
+        resolver.get().resolve(&from, wikilink::split_heading(&target).0).filter(|found| *found != from)
+    });
+    let archive_selection = RwSignal::new(0u32);
 
     // After rendering, honor `[[note#heading]]`.
     Effect::new(move |_| {
@@ -547,6 +614,20 @@ pub fn NoteView(path: String) -> impl IntoView {
                             }
                         }}
                     </span>
+                    <Show when=move || editing.get() && load.get() == Load::Ready>
+                        <button
+                            class="icon-btn"
+                            type="button"
+                            aria-label=tr("ui-archive-selection")
+                            title=tr("ui-archive-selection")
+                            data-action="archive-selection"
+                            // Keep the selection of the editor.
+                            on:pointerdown=move |e| e.prevent_default()
+                            on:click=move |_| archive_selection.update(|n| *n += 1)
+                        >
+                            {icon("archive")}
+                        </button>
+                    </Show>
                     <Show when=move || can_write.get()>
                         <button
                             class="icon-btn"
@@ -571,6 +652,32 @@ pub fn NoteView(path: String) -> impl IntoView {
                     </Show>
                 </FileHeader>
             </div>
+            <Show when=move || load.get() == Load::Ready && shelved.get().any()>
+                <div class="shelved-banner" role="note" data-banner="shelved">
+                    {icon("archive")}
+                    <span class="grow">
+                        {move || {
+                            let state_now = shelved.get();
+                            match (state_now.superseded_by, replaced_by.get()) {
+                                (Some(_), Some(found)) => {
+                                    let href = url_for(&slug.get_value(), &found);
+                                    let title = paths::title_of(&found).to_string();
+                                    view! {
+                                        <span>{tr("ui-superseded-by")} " "</span>
+                                        <a class="internal" data-superseded-by=found.clone() href=href>{title}</a>
+                                    }
+                                        .into_any()
+                                }
+                                (Some(name), None) => view! { <span>{ta("ui-superseded-by-missing", &[("name", &name)])}</span> }.into_any(),
+                                (None, _) => view! { <span>{tr("ui-note-archived")}</span> }.into_any(),
+                            }
+                        }}
+                    </span>
+                    <Show when=move || can_write.get()>
+                        <button class="btn small" type="button" data-action="restore-note" on:click=restore_note>{tr("ui-restore")}</button>
+                    </Show>
+                </div>
+            </Show>
             {move || match load.get() {
                 Load::Loading => view! { <Skeleton lines=6 /> }.into_any(),
                 Load::Failed(message) => view! { <p class="form-error" role="alert">{message}</p> }.into_any(),
@@ -582,6 +689,7 @@ pub fn NoteView(path: String) -> impl IntoView {
                             <Editor
                                 text=text
                                 remote_rev=remote_rev
+                                archive=archive_selection
                                 on_change=on_change
                                 on_save=on_save
                                 on_open_link=Callback::new(open_target)

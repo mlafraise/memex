@@ -6,6 +6,7 @@
 //!
 //! The code is synchronous; async callers use `spawn_blocking`.
 
+mod archive;
 mod brains;
 mod compact;
 mod convert;
@@ -17,9 +18,11 @@ mod graph;
 mod indexes;
 mod maintenance;
 mod quota;
+mod reads;
 pub mod retrieve;
 pub mod semantic;
 
+pub use archive::{PassageSelector, ToSort, ToSortNote, TO_SORT_DAYS, TO_SORT_MAX};
 pub use brains::{BrainInfo, TRASH_RETENTION_DAYS, WITH_ACCOUNT};
 pub use compact::{CompactOptions, Compaction, HistoriesLock};
 pub use encryption::{KeyState, ENCRYPTED_IDLE_SECS};
@@ -30,6 +33,7 @@ pub use graph::{Graph, GraphEdge, GraphNode, LinkInfo};
 pub use indexes::{IndexLimits, INDEX_IDLE_SECS, INDEX_WRITER_IDLE_SECS, MAX_OPEN_INDEXES};
 pub use maintenance::{ReconcileReport, SyncedChange};
 pub use quota::{OwnedBrain, Usage};
+pub use reads::READ_FLUSH_SECS;
 pub use retrieve::{Neighbor, Passage, Retrieval, RetrieveOptions};
 pub use semantic::{SearchHit, SearchMode, SearchResults, SemanticHit, SemanticStatus};
 
@@ -77,6 +81,12 @@ pub struct Service {
     open_brains: encryption::OpenBrains,
     /// See [`Service::set_autosave_window`].
     autosave_window: std::sync::atomic::AtomicI64,
+    /// Archived notes of recently used brains (see [`archive`]).
+    archived: archive::ArchivedCache,
+    /// Reads of notes not written to the database yet (see [`reads`]).
+    reads: reads::ReadLog,
+    /// Brains whose search index was seen to hold their notes.
+    indexes_checked: std::sync::RwLock<std::collections::HashSet<String>>,
 }
 
 /// Decides whether a brain-relative path is left out of the index.
@@ -114,6 +124,9 @@ impl Service {
             admins_scoped: AtomicBool::new(false),
             open_brains: encryption::OpenBrains::default(),
             autosave_window: std::sync::atomic::AtomicI64::new(AUTOSAVE_WINDOW_SECS),
+            archived: archive::ArchivedCache::default(),
+            reads: reads::ReadLog::default(),
+            indexes_checked: std::sync::RwLock::default(),
         };
         service.finish_conversions();
         Ok(service)
@@ -237,6 +250,33 @@ impl Service {
         self.vaults.lock().unwrap_or_else(|p| p.into_inner()).remove(brain_id);
         self.indexes.forget(brain_id);
         self.links.forget(brain_id);
+        self.archived.forget(brain_id);
+    }
+
+    /// Feeds the search index of `brain` again when it was recreated empty
+    /// (its format changed with a new version of Memex, or it was damaged).
+    /// Looked at once per brain and per run; a brain being written to is
+    /// left for the next request.
+    fn ensure_index(&self, brain: &Brain) {
+        if self.indexes_checked.read().unwrap_or_else(|p| p.into_inner()).contains(&brain.id) {
+            return;
+        }
+        let lock = self.write_lock(&brain.id);
+        let Ok(_guard) = lock.try_lock() else { return };
+        // Opening is what finds an unusable index and marks it.
+        let fed = self.index(brain).and_then(|_| {
+            if memex_search::needs_rebuild(&self.index_dir(brain)) {
+                tracing::info!("rebuilding the search index of {}", brain.slug);
+                self.reindex(brain)?;
+            }
+            Ok(())
+        });
+        match fed {
+            Ok(()) => {
+                self.indexes_checked.write().unwrap_or_else(|p| p.into_inner()).insert(brain.id.clone());
+            }
+            Err(e) => tracing::warn!("cannot rebuild the search index of {}: {e}", brain.slug),
+        }
     }
 
     /// True when being an administrator gives `p` every brain.
@@ -330,6 +370,7 @@ impl Service {
         if !access.any() {
             return Err(Error::not_found("brain"));
         }
+        self.ensure_index(&brain);
         Ok((brain, access))
     }
 

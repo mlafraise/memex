@@ -200,6 +200,7 @@ fn More() -> impl IntoView {
             <div class="list" data-list="tools">
                 {row("/search".into(), "search", "ui-search")}
                 {move || row(format!("{}?view=activity", url_for(&state.slug.get(), "")), "history", "ui-activity")}
+                {move || row(format!("{}?view=to-sort", url_for(&state.slug.get(), "")), "archive", "ui-to-sort")}
                 {row("/settings/connected".into(), "sparkle", "ui-connected-ais")}
                 <Show when=move || !guest() && !state.is_admin() && !state.is_local()>{row("/admin/members".into(), "users", "ui-members-sharing")}</Show>
                 <Show when=move || state.is_local()>{row("/admin/brains".into(), "brain", "ui-local-manage-brains")}</Show>

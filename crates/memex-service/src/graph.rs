@@ -10,6 +10,9 @@ pub struct GraphNode {
     pub title: String,
     /// Number of links from and to this note.
     pub degree: usize,
+    /// The note is archived, or replaced by another note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -77,8 +80,23 @@ impl Service {
 
     /// The link graph of the notes the principal can read. Links to notes it
     /// cannot read are omitted entirely, so nothing leaks through titles.
+    ///
+    /// Archived notes and notes replaced by another are left out, with the
+    /// links from and to them: see [`Service::graph_with`].
     pub fn graph(&self, p: &Principal, brain_id: &str) -> Result<Graph> {
-        let (notes, edges, _) = self.readable_links(p, brain_id)?;
+        self.graph_with(p, brain_id, false)
+    }
+
+    /// [`Service::graph`], with the archived notes when `include_archived`
+    /// is set; their nodes are marked.
+    pub fn graph_with(&self, p: &Principal, brain_id: &str, include_archived: bool) -> Result<Graph> {
+        let (mut notes, mut edges, _) = self.readable_links(p, brain_id)?;
+        let (brain, _) = self.open_brain(p, brain_id)?;
+        let archived = self.archived_notes(&brain)?;
+        if !include_archived {
+            notes.retain(|path| !archived.contains(path));
+            edges.retain(|(a, b)| !archived.contains(a) && !archived.contains(b));
+        }
         let mut degree: HashMap<&str, usize> = HashMap::new();
         let unique: BTreeSet<(&str, &str)> = edges.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         for (a, b) in &unique {
@@ -91,6 +109,7 @@ impl Service {
                 .map(|path| GraphNode {
                     title: title_of(path),
                     degree: degree.get(path.as_str()).copied().unwrap_or(0),
+                    archived: archived.contains(path),
                     path: path.clone(),
                 })
                 .collect(),

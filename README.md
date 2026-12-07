@@ -122,6 +122,7 @@ who may do what.
 | `memex-search` | Full-text index (tantivy), wiki links, backlinks |
 | `memex-embed` | Local embeddings for semantic search: model, tokenizer, chunker, vector search |
 | `memex-service` | Every operation on a brain, behind the authorization check |
+| `memex-archive` | Soft forgetting: the archived state of notes and passages, read from their Markdown |
 | `memex-auth` | Accounts, sessions, invitations, OAuth 2.1 |
 | `memex-sync` | Sync protocol: wire types, server engine, client and sync manager |
 | `memex-desktop` | The app's local instance: local API, connection to a server, always-on sync |

@@ -281,6 +281,38 @@ pub struct TreeEntry {
     pub level: Level,
     #[serde(default)]
     pub restricted: bool,
+    /// A note that is archived or replaced by another.
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// A note proposed for sorting (`GET /brains/{brain}/to-sort`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct ToSortNote {
+    pub path: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+    #[serde(default)]
+    pub reads: i64,
+    #[serde(default)]
+    pub level: Level,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct ToSort {
+    #[serde(default)]
+    pub notes: Vec<ToSortNote>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub older_than_days: i64,
+    /// False for an encrypted brain: only modifications count there.
+    #[serde(default)]
+    pub reads_recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -495,6 +527,8 @@ pub struct GraphNode {
     pub title: String,
     #[serde(default)]
     pub degree: usize,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]

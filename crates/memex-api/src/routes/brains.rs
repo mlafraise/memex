@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use memex_core::{Error, FileMeta, Level};
-use memex_service::{Shared, WriteMode, WriteOutcome};
+use memex_service::{PassageSelector, Shared, WriteMode, WriteOutcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -35,6 +35,10 @@ pub fn routes() -> Router<AppState> {
         .route("/brains/{brain}/search", get(super::semantic::search))
         .route("/brains/{brain}/graph", get(graph))
         .route("/brains/{brain}/changes", get(changes))
+        .route("/brains/{brain}/archive", post(archive))
+        .route("/brains/{brain}/archive/passage", post(archive_passage))
+        .route("/brains/{brain}/supersede", post(supersede))
+        .route("/brains/{brain}/to-sort", get(to_sort))
         .route("/brains/{brain}/grants", get(list_grants).put(set_grant).delete(remove_grant))
         .route("/brains/{brain}/shares", get(list_shares))
         .route("/brains/{brain}/shares/{id}", delete(cancel_share))
@@ -338,13 +342,134 @@ async fn links(
     Ok(Json(json!(info)))
 }
 
+/// `1` or `true`: how a query string says yes.
+pub(crate) fn flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1" || v == "true")
+}
+
+#[derive(Deserialize)]
+struct GraphQuery {
+    /// Also show archived notes (marked `archived`).
+    include_archived: Option<String>,
+}
+
 async fn graph(
     State(state): State<AppState>,
     caller: Caller,
     Path(brain): Path<String>,
+    Query(q): Query<GraphQuery>,
 ) -> ApiResult<Json<Value>> {
-    let g = state.run(move |svc| svc.graph(&caller.principal, &brain)).await?;
+    let include = flag(q.include_archived.as_deref());
+    let g = state.run(move |svc| svc.graph_with(&caller.principal, &brain, include)).await?;
     Ok(Json(json!(g)))
+}
+
+#[derive(Deserialize)]
+struct ArchiveBody {
+    paths: Vec<String>,
+    /// `false` restores.
+    archived: bool,
+}
+
+/// Archives notes, or restores them, as one entry of the history.
+async fn archive(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(brain): Path<String>,
+    Json(b): Json<ArchiveBody>,
+) -> ApiResult<Json<Value>> {
+    if b.paths.is_empty() || b.paths.len() > memex_service::TO_SORT_MAX {
+        return Err(invalid("paths must name between 1 and 1000 notes"));
+    }
+    let files =
+        state.run(move |svc| svc.set_archived(&caller.principal, &brain, &b.paths, b.archived)).await?;
+    Ok(Json(json!({ "files": files })))
+}
+
+#[derive(Deserialize)]
+struct PassageBody {
+    path: String,
+    /// `false` restores.
+    archived: bool,
+    /// First and last line, counted from 1.
+    lines: Option<(usize, usize)>,
+    /// A heading: the section under it.
+    section: Option<String>,
+    /// Exact text, occurring once: the lines holding it.
+    text: Option<String>,
+    /// Every archived passage of the note (to restore them).
+    #[serde(default)]
+    all: bool,
+    /// Do nothing unless the note still has this hash.
+    if_match: Option<String>,
+}
+
+/// Archives lines of a note, or restores an archived passage.
+async fn archive_passage(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(brain): Path<String>,
+    Json(b): Json<PassageBody>,
+) -> ApiResult<Json<Value>> {
+    let selector = match (b.lines, b.section, b.text, b.all) {
+        (Some((first, last)), None, None, false) => PassageSelector::Lines { first, last },
+        (None, Some(section), None, false) => PassageSelector::Section(section),
+        (None, None, Some(text), false) => PassageSelector::Text(text),
+        (None, None, None, true) => PassageSelector::All,
+        _ => return Err(invalid("give one of lines, section, text or all")),
+    };
+    let meta = state
+        .run(move |svc| {
+            let (p, if_match) = (&caller.principal, b.if_match.as_deref());
+            if b.archived {
+                svc.archive_passage(p, &brain, &b.path, &selector, if_match)
+            } else {
+                svc.restore_passage(p, &brain, &b.path, &selector, if_match)
+            }
+        })
+        .await?;
+    Ok(Json(json!({ "meta": meta })))
+}
+
+#[derive(Deserialize)]
+struct SupersedeBody {
+    path: String,
+    /// The note that replaces `path`; `null` removes the mark.
+    by: Option<String>,
+}
+
+async fn supersede(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(brain): Path<String>,
+    Json(b): Json<SupersedeBody>,
+) -> ApiResult<Json<Value>> {
+    let meta = state
+        .run(move |svc| svc.set_superseded_by(&caller.principal, &brain, &b.path, b.by.as_deref()))
+        .await?;
+    Ok(Json(json!({ "meta": meta })))
+}
+
+#[derive(Deserialize)]
+struct ToSortQuery {
+    /// Days without a modification or a read (default 180).
+    days: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// Notes left alone for long: candidates for archiving.
+async fn to_sort(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(brain): Path<String>,
+    Query(q): Query<ToSortQuery>,
+) -> ApiResult<Json<Value>> {
+    let found = state
+        .run(move |svc| {
+            svc.to_sort(&caller.principal, &brain, q.days, q.limit.unwrap_or(200), memex_core::now())
+        })
+        .await?;
+    Ok(Json(json!(found)))
 }
 
 async fn changes(

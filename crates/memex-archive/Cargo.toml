@@ -1,0 +1,8 @@
+[package]
+name = "memex-archive"
+description = "Archived state of Memex notes, kept in their Markdown: front matter keys and passage markers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

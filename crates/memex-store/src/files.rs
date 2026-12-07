@@ -485,6 +485,83 @@ impl Store {
         Ok(out)
     }
 
+    /// Adds reads of notes: for each `(brain, path)`, the time of the
+    /// latest read and how many there were. One transaction for the whole
+    /// batch. Only brains stored in clear keep such rows: what concerns a
+    /// brain that is encrypted, being encrypted, or gone is dropped here,
+    /// in the statement itself, so that a read noted just before a brain
+    /// was encrypted cannot land after.
+    pub fn record_reads(&self, reads: &[(String, String, i64, i64)]) -> Result<()> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO file_reads (brain_id, path, read_at, reads)
+                 SELECT ?1, ?2, ?3, ?4 WHERE (SELECT enc_state FROM brains WHERE id = ?1) = ''
+                 ON CONFLICT (brain_id, path) DO UPDATE SET
+                    read_at = MAX(read_at, excluded.read_at), reads = reads + excluded.reads",
+            )?;
+            for (brain_id, path, at, count) in reads {
+                st.execute(params![brain_id, path, at, count])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `(time of the last read, number of reads)` of every note of a brain
+    /// that was read since reads are recorded.
+    pub fn reads(&self, brain_id: &str) -> Result<HashMap<String, (i64, i64)>> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare_cached("SELECT path, read_at, reads FROM file_reads WHERE brain_id = ?1")
+            .map_err(db_err)?;
+        let rows = st
+            .query_map(params![brain_id], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    /// How many notes have their reads recorded, all brains together.
+    pub fn count_reads(&self) -> Result<i64> {
+        self.conn().query_row("SELECT COUNT(*) FROM file_reads", [], |r| r.get(0)).map_err(db_err)
+    }
+
+    /// The same for some paths only.
+    pub fn reads_of(&self, brain_id: &str, paths: &[&str]) -> Result<HashMap<String, (i64, i64)>> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare_cached("SELECT read_at, reads FROM file_reads WHERE brain_id = ?1 AND path = ?2")
+            .map_err(db_err)?;
+        let mut out = HashMap::with_capacity(paths.len());
+        for path in paths {
+            let row: Option<(i64, i64)> = st
+                .query_row(params![brain_id, path], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(db_err)?;
+            if let Some(row) = row {
+                out.insert(path.to_string(), row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Carries what is known of the reads of `from` over to `to` (the note
+    /// moved), or drops it without `to` (the note was deleted).
+    pub fn move_reads(&self, brain_id: &str, from: &str, to: Option<&str>) -> Result<()> {
+        let conn = self.conn();
+        match to {
+            Some(to) => conn.execute(
+                "UPDATE OR REPLACE file_reads SET path = ?3 WHERE brain_id = ?1 AND path = ?2",
+                params![brain_id, from, to],
+            ),
+            None => conn
+                .execute("DELETE FROM file_reads WHERE brain_id = ?1 AND path = ?2", params![brain_id, from]),
+        }
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// All live files of a brain, sorted by path.
     pub fn list_files(&self, brain_id: &str) -> Result<Vec<FileMeta>> {
         let codec = self.codec(brain_id)?;

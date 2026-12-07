@@ -329,7 +329,8 @@ impl Store {
     /// The past versions of the files are not carried over: the changes
     /// stay listed, without content, except the current version of each
     /// file, which `current` maps (by clear path) to its blob in the new
-    /// history. Links and vectors are dropped; they are computed again.
+    /// history. Links and vectors are dropped; they are computed again. So
+    /// is what was noted of the reads of its notes, for good.
     pub fn encrypt_brain_rows(
         &self,
         brain_id: &str,
@@ -382,6 +383,9 @@ impl Store {
             }
             c.execute("DELETE FROM links WHERE brain_id = ?1", params![brain_id])?;
             c.execute("DELETE FROM embeddings WHERE brain_id = ?1", params![brain_id])?;
+            // Which notes were read, and when, is not kept for an
+            // encrypted brain; what was noted names its notes in clear.
+            c.execute("DELETE FROM file_reads WHERE brain_id = ?1", params![brain_id])?;
             for table in ["grants", "pending_shares", "oauth_authorization_scopes"] {
                 let paths: Vec<String> = c
                     .prepare(&format!("SELECT DISTINCT path FROM {table} WHERE brain_id = ?1 AND path != ''"))?

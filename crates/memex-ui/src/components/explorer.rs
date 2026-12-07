@@ -99,8 +99,20 @@ pub fn Explorer(#[prop(into)] active: Signal<String>) -> impl IntoView {
     let drop_target = RwSignal::new(None::<String>);
     let dragging_resize = RwSignal::new(false);
 
-    let rows =
-        Memo::new(move |_| state.tree.with(|entries| state.expanded.with(|ex| tree::rows(entries, ex))));
+    let has_archived = Memo::new(move |_| state.tree.with(|entries| entries.iter().any(|e| e.archived)));
+    let rows = Memo::new(move |_| {
+        let hide = state.hide_archived.get();
+        state.tree.with(|entries| {
+            state.expanded.with(|ex| {
+                if hide && entries.iter().any(|e| e.archived) {
+                    let shown: Vec<_> = entries.iter().filter(|e| !e.archived).cloned().collect();
+                    tree::rows(&shown, ex)
+                } else {
+                    tree::rows(entries, ex)
+                }
+            })
+        })
+    });
 
     // Reveal the open note in the tree.
     Effect::new(move |_| {
@@ -244,6 +256,8 @@ pub fn Explorer(#[prop(into)] active: Signal<String>) -> impl IntoView {
                 class="tree-row"
                 class:dir=is_dir
                 class:file=!is_dir
+                class:archived=row.archived
+                data-archived=row.archived.then_some("true")
                 class:active=move || active.get() == path.get_value()
                 class:drop=move || is_dir && drop_target.get().as_deref() == Some(path.get_value().as_str())
                 href=href
@@ -302,6 +316,7 @@ pub fn Explorer(#[prop(into)] active: Signal<String>) -> impl IntoView {
                 </span>
                 <span class="name">{row.name.clone()}</span>
                 {show_ext.then(|| view! { <span class="ext">{ext.clone()}</span> })}
+                {row.archived.then(|| view! { <span class="lock" title=tr("ui-archived") aria-label=tr("ui-archived")>{icon("archive")}</span> })}
                 {row.restricted.then(|| view! { <span class="lock" title=tr("ui-restricted") aria-label=tr("ui-restricted")>{icon("lock")}</span> })}
             </a>
         }
@@ -338,6 +353,20 @@ pub fn Explorer(#[prop(into)] active: Signal<String>) -> impl IntoView {
                     <span>{move || state.brain().map(|b| b.name).unwrap_or_else(|| t("ui-no-brain"))}</span>
                     {icon("chevron-down")}
                 </button>
+                <Show when=move || has_archived.get()>
+                    <button
+                        class="icon-btn boxed"
+                        class:on=move || !state.hide_archived.get()
+                        type="button"
+                        data-action="toggle-archived"
+                        aria-pressed=move || if state.hide_archived.get() { "false" } else { "true" }
+                        aria-label=move || if state.hide_archived.get() { t("ui-archived-show") } else { t("ui-archived-hide") }
+                        title=move || if state.hide_archived.get() { t("ui-archived-show") } else { t("ui-archived-hide") }
+                        on:click=move |_| state.set_hide_archived(!state.hide_archived.get_untracked())
+                    >
+                        {icon("archive")}
+                    </button>
+                </Show>
                 <Show when=move || can_write_somewhere(state)>
                     <button class="icon-btn boxed" type="button" aria-haspopup="menu" aria-label=tr("ui-new") title=tr("ui-new") on:click=move |_| add_menu.set(true)>
                         {icon("plus")}
@@ -523,7 +552,7 @@ pub fn TreeMenu() -> impl IntoView {
         };
         let write = level.can_write();
         let owner = level >= Level::Owner;
-        let (x, y) = clamp_position(menu.x, menu.y, 210, if menu.is_dir { 300 } else { 250 });
+        let (x, y) = clamp_position(menu.x, menu.y, 210, if menu.is_dir { 300 } else { 320 });
         let slug = state.slug.get_untracked();
         let link = format!("{}{}", util::origin(), url_for(&slug, &path));
         let download = format!("{}?download=1", api::file_url(&slug, &path));
@@ -559,6 +588,18 @@ pub fn TreeMenu() -> impl IntoView {
                         <div class="menu-sep"></div>
                         {item("pencil", "ui-rename", false, modal(Modal::Rename { path: path.clone() }))}
                         {item("folder", "ui-move-to", false, modal(Modal::Move { path: path.clone() }))}
+                    }
+                })}
+                // Forgetting demotes, never deletes; and only notes, not folders.
+                {(write && !menu.is_dir && paths::is_markdown(&path)).then(|| {
+                    let archived = state.entry_untracked(&path).is_some_and(|e| e.archived);
+                    view! {
+                        {if archived {
+                            item("archive", "ui-restore-note", false, Box::new(move || state.archive_notes(vec![p.get_value()], false)))
+                        } else {
+                            item("archive", "ui-archive", false, Box::new(move || state.archive_notes(vec![p.get_value()], true)))
+                        }}
+                        {item("link", "ui-supersede", false, modal(Modal::Supersede { path: path.clone() }))}
                     }
                 })}
                 <div class="menu-sep"></div>

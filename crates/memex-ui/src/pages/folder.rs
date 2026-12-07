@@ -240,7 +240,7 @@ pub fn FolderView(dir: String) -> impl IntoView {
             .map(|e| {
                 let at = e.updated_at;
                 view! {
-                    <a class="list-row" href=url_for(&s.get_value(), &e.path) style="min-height:40px">
+                    <a class="list-row" class:archived=e.archived href=url_for(&s.get_value(), &e.path) style="min-height:40px">
                         <span class="folder-ico" style="color:var(--faint)">{icon(crate::components::info::icon_for_path(&e.path))}</span>
                         <span class="title" style="font-weight:500">{paths::title_of(&e.path).to_string()}</span>
                         <span class="meta">{move || relative_time(state.now.get().max(at), at)}</span>

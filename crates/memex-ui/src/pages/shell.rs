@@ -41,6 +41,7 @@ enum Main {
     Missing(String),
     History(String),
     Activity,
+    ToSort,
     Graph,
     Search,
     Settings(String),
@@ -91,10 +92,10 @@ pub fn Shell() -> impl IntoView {
             } else if !state.tree_ready() {
                 Main::Loading
             } else if path.is_empty() {
-                if util::query_param(&state.route.get().1, "view").as_deref() == Some("activity") {
-                    Main::Activity
-                } else {
-                    Main::Folder(path)
+                match util::query_param(&state.route.get().1, "view").as_deref() {
+                    Some("activity") => Main::Activity,
+                    Some("to-sort") => Main::ToSort,
+                    _ => Main::Folder(path),
                 }
             } else {
                 let query = state.route.get().1;
@@ -188,6 +189,7 @@ pub fn Shell() -> impl IntoView {
         Main::Missing(path) => view! { <pages::note::MissingNote path=path /> }.into_any(),
         Main::History(path) => view! { <pages::history::HistoryView path=path /> }.into_any(),
         Main::Activity => view! { <pages::folder::ActivityView /> }.into_any(),
+        Main::ToSort => view! { <pages::tosort::ToSortView /> }.into_any(),
         Main::Graph => view! { <pages::graph::GraphView /> }.into_any(),
         Main::Search => view! { <pages::search::SearchView /> }.into_any(),
         Main::Settings(tab) => view! { <pages::settings::Settings tab=tab /> }.into_any(),
@@ -293,6 +295,7 @@ pub fn Shell() -> impl IntoView {
                             .map(|entry| t(entry.1))
                             .unwrap_or_else(|| t("ui-members-sharing")),
                         Main::Activity => t("ui-activity"),
+                        Main::ToSort => t("ui-to-sort"),
                         Main::Folder(p) if !p.is_empty() => paths::file_name(&p).to_string(),
                         Main::Folder(_) => t("ui-home"),
                         _ => String::new(),
@@ -396,6 +399,16 @@ fn ActivityBar() -> impl IntoView {
                 title=tr("ui-activity")
             >
                 {icon("history")}
+            </a>
+            <a
+                class="act-btn"
+                class:active=move || util::query_param(&state.route.get().1, "view").as_deref() == Some("to-sort")
+                href=move || format!("{}?view=to-sort", home())
+                aria-label=tr("ui-to-sort")
+                title=tr("ui-to-sort")
+                data-nav="to-sort"
+            >
+                {icon("archive")}
             </a>
             <Show when=move || state.is_local()>
                 <a

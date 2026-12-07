@@ -4,6 +4,7 @@ members = [
     "crates/memex-core",
     "crates/memex-crypt",
     "crates/memex-i18n",
+    "crates/memex-archive",
     "crates/memex-store",
     "crates/memex-vault",
     "crates/memex-search",
@@ -32,6 +33,7 @@ license = "Apache-2.0"
 memex-core = { path = "crates/memex-core" }
 memex-crypt = { path = "crates/memex-crypt" }
 memex-i18n = { path = "crates/memex-i18n" }
+memex-archive = { path = "crates/memex-archive" }
 memex-store = { path = "crates/memex-store" }
 memex-vault = { path = "crates/memex-vault" }
 memex-search = { path = "crates/memex-search" }

@@ -104,6 +104,7 @@ enum TableClass {
 /// checks the schema against both lists); one that is not counts as rights.
 const NEUTRAL_TABLES: &[&str] = &[
     "files",
+    "file_reads",
     "changes",
     "links",
     "sealed_links",

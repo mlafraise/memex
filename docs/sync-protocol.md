@@ -23,6 +23,11 @@ a headless client for one brain (`SyncClient`) and, behind the cargo feature
 A client only ever hears about paths it can read. Gaps in the sequence
 numbers it receives are normal.
 
+Whether a note or a passage is archived
+([soft forgetting](api.md#soft-forgetting)) is written in the Markdown of
+the note, so the protocol knows nothing about it: archiving is a change of
+content and reaches every replica like any other edit.
+
 The history that people browse groups the successive saves of the web
 editor into one entry ([API](api.md#history-entries)). The change log does
 not: each save is a change with the next `seq`. The server drops such a

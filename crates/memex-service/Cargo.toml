@@ -12,6 +12,7 @@ memex-crypt.workspace = true
 memex-vault.workspace = true
 memex-search.workspace = true
 memex-embed.workspace = true
+memex-archive.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["sync"] }

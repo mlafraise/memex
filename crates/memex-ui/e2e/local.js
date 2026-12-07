@@ -132,7 +132,7 @@ function named(endpoint, host, p) {
     const standIn = await fetch(url + '/__double/local-account', { method: 'POST', body: JSON.stringify({ email: EMAIL, password: PASSWORD }) });
     assert(standIn.ok, 'the stand-in account signs in');
   }
-  const { test, skip, watch, unwatch, newContext, api, row, shot, finish, consoleErrors } = suite('local', url);
+  const { test, skip, watch, unwatch, newContext, api, row, contextMenu, shot, finish, consoleErrors } = suite('local', url);
   console.log(`== local mode suite on ${url} (${real ? `real local instance, phase ${PHASE}` : 'test double of the local instance'}) ==`);
   const first = PHASE !== 'restart';
   const second = PHASE !== 'first';
@@ -219,6 +219,25 @@ function named(endpoint, host, p) {
     } else {
       skip('local: an edit made by another program shows up', 'the test double has no folder; run-desktop.sh covers it');
     }
+
+    await test('local: a note is archived, left out of search, and restored, without a server', async () => {
+      const plan = 'Projets/Plan.md';
+      await page.goto(`${url}/b/${SLUG}/${plan}`);
+      await row(page, plan).waitFor();
+      await contextMenu(page, plan, LANG === 'fr' ? 'Archiver' : 'Archive');
+      await page.locator(`.tree [data-path="${plan}"][data-archived]`).waitFor();
+      await page.locator('[data-banner=shelved]').waitFor();
+      assert((await D.read(SLUG, plan)) === '---\narchived: true\n---\n# Plan\n', 'the state is in the file');
+      assert((await D.get(`/brains/${SLUG}/search?q=Plan`)).hits.length === 0, 'left out of search');
+      assert((await D.get(`/brains/${SLUG}/search?q=Plan&include_archived=true`)).hits.length === 1, 'found when asked for');
+      const sort = await D.get(`/brains/${SLUG}/to-sort`);
+      assert(Array.isArray(sort.notes) && sort.reads_recorded === true, 'the notes to sort are answered here: ' + JSON.stringify(sort));
+      await page.locator('[data-action=restore-note]').click();
+      await eventually(async () => (await D.read(SLUG, plan)) === '# Plan\n', 'restored to the same text');
+      await eventually(async () => (await page.locator(`.tree [data-path="${plan}"][data-archived]`).count()) === 0, 'no longer muted');
+      const history = await D.get(`/brains/${SLUG}/history/Projets/Plan.md`);
+      assert(history.changes.length === 3, 'one entry per action: ' + history.changes.length);
+    });
 
     await test('local: nothing is offered that needs a server', async () => {
       await page.goto(`${url}/b/${SLUG}`);

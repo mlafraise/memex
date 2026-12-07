@@ -280,6 +280,7 @@ async fn protocol_basics_are_stateless_json() {
         names,
         [
             "append_note",
+            "archive_note",
             "create_brain",
             "create_folder",
             "delete_path",
@@ -331,7 +332,7 @@ async fn protocol_basics_are_stateless_json() {
         .await;
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(reply.content_type, "application/json");
-    assert_eq!(reply.json()["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(reply.json()["result"]["tools"].as_array().unwrap().len(), 14);
     assert_eq!(reply.json()["id"], "a");
 }
 
@@ -373,7 +374,7 @@ async fn mounting_and_trailing_slash() {
         let reply = e.send(post(&e, suffix)).await;
         assert_eq!(reply.status, 200, "{suffix:?}: {}", reply.text);
         assert_eq!(reply.content_type, "application/json");
-        assert_eq!(reply.json()["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(reply.json()["result"]["tools"].as_array().unwrap().len(), 14);
         let reply = e.send(e.http.post(format!("{}{suffix}", e.url)).body(LIST)).await;
         assert_eq!(reply.status, 401, "{suffix:?}");
         let reply = e.send(e.http.get(format!("{}{suffix}", e.url)).bearer_auth(ADMIN)).await;
@@ -387,7 +388,7 @@ async fn mounting_and_trailing_slash() {
     let e = env().await;
     let reply = e.send(post(&e, "")).await;
     assert_eq!(reply.status, 200, "{}", reply.text);
-    assert_eq!(reply.json()["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(reply.json()["result"]["tools"].as_array().unwrap().len(), 14);
     for suffix in ["/", "/other"] {
         let reply = e.send(post(&e, suffix)).await;
         assert_eq!(reply.text, "outer fallback", "{suffix:?}");
@@ -770,6 +771,9 @@ async fn folder_restrictions_are_enforced() {
         ("delete_path", json!({ "brain": b, "path": "Clients" })),
         ("move_path", json!({ "brain": b, "from": p, "to": "Clients/moved.md" })),
         ("create_folder", json!({ "brain": b, "path": "Clients/New" })),
+        ("archive_note", json!({ "brain": b, "path": p })),
+        ("archive_note", json!({ "brain": b, "path": p, "text": "TODO call" })),
+        ("archive_note", json!({ "brain": b, "path": p, "superseded_by": "Clients/Leroux/note.md" })),
     ];
     for (tool, args) in attempts {
         let err = e.call(t, tool, args.clone()).await.err();
@@ -789,6 +793,8 @@ async fn folder_restrictions_are_enforced() {
         ("move_path", json!({ "brain": b, "from": "Finance/budget.md", "to": "Clients/budget.md" })),
         ("create_folder", json!({ "brain": b, "path": "Finance/New" })),
         ("write_note", json!({ "brain": b, "path": "root.md", "content": "new" })),
+        ("archive_note", json!({ "brain": b, "path": "Finance/budget.md" })),
+        ("archive_note", json!({ "brain": b, "path": "Finance/budget.md", "text": "secret" })),
     ];
     for (tool, args) in attempts {
         let err = e.call(t, tool, args.clone()).await.err();
@@ -832,6 +838,10 @@ async fn read_only_scope_cannot_write() {
         ("move_path", json!({ "brain": b, "from": p, "to": "b.md" })),
         ("delete_path", json!({ "brain": b, "path": p })),
         ("create_folder", json!({ "brain": b, "path": "New" })),
+        ("archive_note", json!({ "brain": b, "path": p })),
+        ("archive_note", json!({ "brain": b, "path": p, "archived": false })),
+        ("archive_note", json!({ "brain": b, "path": p, "text": "secret" })),
+        ("archive_note", json!({ "brain": b, "path": p, "superseded_by": "Clients/Leroux/note.md" })),
     ];
     for (tool, args) in attempts {
         let err = e.call(NO_WRITE, tool, args.clone()).await.err();
@@ -1134,4 +1144,186 @@ async fn read_note_outline_and_section() {
     assert_eq!(huge(json!({ "section": "Small" })).await.ok()["content"], "## Small\n\nTiny part.\n\n");
     let err = huge(json!({ "section": "Large" })).await.err();
     assert!(err.starts_with("error-too-large") && err.len() < 400, "{err}");
+}
+
+#[tokio::test]
+async fn archiving_a_note_takes_it_out_of_search_until_asked() {
+    let e = env().await;
+    let b = e.brain();
+    let p = "Clients/Leroux/note.md";
+    let before = e.service.recent_changes(&e.admin, &e.brain.id, 50).unwrap().len();
+
+    let done = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p })).await.ok();
+    assert_eq!(done["archived"], true);
+    assert_eq!(done["scope"], "note");
+    assert_eq!(e.service.recent_changes(&e.admin, &e.brain.id, 50).unwrap().len(), before + 1);
+    // Archiving again changes nothing and records nothing.
+    let again = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p })).await.ok();
+    assert_eq!(again["hash"], done["hash"]);
+    assert_eq!(e.service.recent_changes(&e.admin, &e.brain.id, 50).unwrap().len(), before + 1);
+
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "zebras" })).await.ok();
+    assert_eq!(Env::paths(&found, "results"), ["Finance/budget.md"]);
+    let found = e
+        .call(ADMIN, "search", json!({ "brain": b, "query": "zebras", "include_archived": true }))
+        .await
+        .ok();
+    let mut paths = Env::paths(&found, "results");
+    paths.sort();
+    assert_eq!(paths, ["Clients/Leroux/note.md", "Finance/budget.md"]);
+    let archived: Vec<&Value> =
+        found["results"].as_array().unwrap().iter().filter(|r| r["archived"] == true).collect();
+    assert_eq!(archived.len(), 1, "{found}");
+    assert_eq!(archived[0]["path"], p);
+
+    // The note is still there, readable, and says what it is.
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p })).await.ok();
+    assert_eq!(note["archived"], true);
+    assert!(note["content"].as_str().unwrap().contains("Leroux likes zebras"), "{note}");
+    assert!(note["notice"].as_str().unwrap().contains("archived"), "{note}");
+    let listed = e.call(ADMIN, "list_directory", json!({ "brain": b, "path": "Clients/Leroux" })).await.ok();
+    assert_eq!(listed["entries"][0]["archived"], true, "{listed}");
+
+    let back = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "archived": false })).await.ok();
+    assert_eq!(back["archived"], false);
+    let text = String::from_utf8(e.service.read(&e.admin, &e.brain.id, p).unwrap().bytes).unwrap();
+    assert_eq!(text, "# Note\n\nLeroux likes zebras & <tags>.\n");
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "zebras" })).await.ok();
+    assert_eq!(found["results"].as_array().unwrap().len(), 2);
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p })).await.ok();
+    assert!(note.get("archived").is_none() && note.get("notice").is_none(), "{note}");
+
+    let err = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": "Clients" })).await.err();
+    assert!(err.starts_with("error-not-found"), "{err}");
+}
+
+#[tokio::test]
+async fn a_superseded_note_points_its_reader_to_the_new_one() {
+    let e = env().await;
+    let b = e.brain();
+    let old = "Clients/Leroux/note.md";
+    let new = "Clients/Martin/brief.md";
+
+    let done =
+        e.call(ADMIN, "archive_note", json!({ "brain": b, "path": old, "superseded_by": new })).await.ok();
+    assert_eq!(done["superseded_by"], new);
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": old })).await.ok();
+    assert_eq!(note["superseded_by"], new);
+    assert!(note["notice"].as_str().unwrap().contains(new), "{note}");
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "zebras" })).await.ok();
+    assert_eq!(Env::paths(&found, "results"), ["Finance/budget.md"]);
+
+    // A reader who cannot see the new note is not told where it is.
+    let done = e
+        .call(ADMIN, "archive_note", json!({ "brain": b, "path": old, "superseded_by": "Finance/budget.md" }))
+        .await
+        .ok();
+    assert_eq!(done["superseded_by"], "Finance/budget.md");
+    let note = e.call(CLIENTS_RO, "read_note", json!({ "brain": b, "path": old })).await.ok();
+    assert!(note.get("superseded_by").is_none(), "{note}");
+    assert_eq!(note["archived"], true);
+    assert!(!note["notice"].as_str().unwrap().contains("Finance"), "{note}");
+
+    for (args, code) in [
+        (json!({ "brain": b, "path": old, "superseded_by": old }), "error-supersede-target"),
+        (json!({ "brain": b, "path": old, "superseded_by": "nope.md" }), "error-not-found"),
+        (json!({ "brain": b, "path": old, "superseded_by": new, "text": "zebras" }), "error-invalid"),
+        (json!({ "brain": b, "path": old, "superseded_by": new, "archived": false }), "error-invalid"),
+    ] {
+        let err = e.call(ADMIN, "archive_note", args.clone()).await.err();
+        assert!(err.starts_with(code), "{args}: {err}");
+    }
+
+    // Restoring is one action: the mark goes away.
+    e.call(ADMIN, "archive_note", json!({ "brain": b, "path": old, "archived": false })).await.ok();
+    let text = String::from_utf8(e.service.read(&e.admin, &e.brain.id, old).unwrap().bytes).unwrap();
+    assert_eq!(text, "# Note\n\nLeroux likes zebras & <tags>.\n");
+}
+
+#[tokio::test]
+async fn archived_passages_are_left_out_of_reads_and_search_and_never_lost() {
+    let e = env().await;
+    let b = e.brain();
+    let p = "Projects/plan.md";
+    let text = "# Plan\n\n## Now\n\nShip the walrus release.\n\n## Before\n\nThe ocelot plan was dropped.\n\n## Later\n\nThink about narwhals.\n";
+    e.call(ADMIN, "write_note", json!({ "brain": b, "path": p, "content": text })).await.ok();
+
+    let done =
+        e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "section": "Before" })).await.ok();
+    assert_eq!(done["scope"], "passage");
+    let stored = String::from_utf8(e.service.read(&e.admin, &e.brain.id, p).unwrap().bytes).unwrap();
+    assert!(stored.contains("<!-- memex:archived -->\n## Before"), "{stored}");
+    assert!(stored.contains("The ocelot plan was dropped."), "{stored}");
+
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p })).await.ok();
+    let content = note["content"].as_str().unwrap();
+    assert!(!content.contains("ocelot") && !content.contains("memex:archived"), "{content}");
+    assert!(content.contains("walrus") && content.contains("narwhals"), "{content}");
+    assert_eq!(note["archived_passages"], 1);
+    assert!(note["archived_notice"].as_str().unwrap().contains("include_archived"), "{note}");
+    assert!(note.get("archived").is_none(), "{note}");
+    let outline = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p, "outline": true })).await.ok();
+    let headings: Vec<&str> =
+        outline["outline"].as_array().unwrap().iter().map(|h| h["heading"].as_str().unwrap()).collect();
+    assert_eq!(headings, ["Plan", "Now", "Later"]);
+    let full =
+        e.call(ADMIN, "read_note", json!({ "brain": b, "path": p, "include_archived": true })).await.ok();
+    assert_eq!(full["content"], stored);
+    assert!(full.get("archived_passages").is_none(), "{full}");
+
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "ocelot" })).await.ok();
+    assert_eq!(found["results"], json!([]));
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "walrus" })).await.ok();
+    assert_eq!(Env::paths(&found, "results"), [p]);
+    let found = e
+        .call(ADMIN, "search", json!({ "brain": b, "query": "ocelot", "include_archived": true }))
+        .await
+        .ok();
+    assert_eq!(Env::paths(&found, "results"), [p]);
+
+    // A rewrite made from what `read_note` returned would delete the passage: refused.
+    let err = e
+        .call(
+            ADMIN,
+            "write_note",
+            json!({ "brain": b, "path": p, "content": content, "expected_hash": note["hash"] }),
+        )
+        .await
+        .err();
+    assert!(err.starts_with("error-archived-passages"), "{err}");
+    assert_eq!(e.service.read(&e.admin, &e.brain.id, p).unwrap().meta.hash, note["hash"].as_str().unwrap());
+    // The other writing tools work on the whole note and keep it.
+    e.call(ADMIN, "edit_note", json!({ "brain": b, "path": p, "old_text": "walrus", "new_text": "seal" }))
+        .await
+        .ok();
+    e.call(ADMIN, "append_note", json!({ "brain": b, "path": p, "content": "Done.\n" })).await.ok();
+    let stored = String::from_utf8(e.service.read(&e.admin, &e.brain.id, p).unwrap().bytes).unwrap();
+    assert!(stored.contains("The ocelot plan was dropped.") && stored.contains("seal"), "{stored}");
+    // So does a rewrite that keeps the passage.
+    let rewritten = stored.replace("narwhals", "belugas");
+    e.call(ADMIN, "write_note", json!({ "brain": b, "path": p, "content": rewritten })).await.ok();
+
+    // A passage is archived by a text it holds, and restored the same way.
+    e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "text": "Think about belugas." }))
+        .await
+        .ok();
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p })).await.ok();
+    assert_eq!(note["archived_passages"], 2);
+    let err = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "text": "nowhere" })).await.err();
+    assert!(err.starts_with("error-no-match"), "{err}");
+    let err = e
+        .call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "text": "seal", "archived": false }))
+        .await
+        .err();
+    assert!(err.starts_with("error-not-archived"), "{err}");
+    for args in [
+        json!({ "brain": b, "path": p, "text": "ocelot", "archived": false }),
+        json!({ "brain": b, "path": p, "text": "belugas", "archived": false }),
+    ] {
+        e.call(ADMIN, "archive_note", args).await.ok();
+    }
+    let stored = String::from_utf8(e.service.read(&e.admin, &e.brain.id, p).unwrap().bytes).unwrap();
+    assert_eq!(stored, text.replace("walrus", "seal").replace("narwhals", "belugas") + "Done.\n");
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "ocelot" })).await.ok();
+    assert_eq!(Env::paths(&found, "results"), [p]);
 }

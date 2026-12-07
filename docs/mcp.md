@@ -97,15 +97,16 @@ are relative to the root of the brain and use `/` (for example `Clients/Martin/b
 |---|---|
 | `list_brains` | Brains the AI can access: id, slug, name, its permission level, number of readable files. |
 | `create_brain` | Creates a new, empty brain (`name`) owned by the user, and opens it to the AI with read and write access. Refused unless the user ticked **Can create new brains** on the consent screen. |
-| `list_directory` | Folders and files under a folder (`path`, default: the root; `recursive`, default: false), with size, hash, last change and level. |
-| `read_note` | Text of a note with its content hash, last modification time and author. With `outline: true`: only its headings (`level`, `heading`, estimated `tokens` of the section) and the estimated `tokens` of the whole note. With `section`: only the text under that heading, sub-sections included. |
+| `list_directory` | Folders and files under a folder (`path`, default: the root; `recursive`, default: false), with size, hash, last change and level. Archived notes are marked `archived`. |
+| `read_note` | Text of a note with its content hash, last modification time and author. With `outline: true`: only its headings (`level`, `heading`, estimated `tokens` of the section) and the estimated `tokens` of the whole note. With `section`: only the text under that heading, sub-sections included. Archived passages are left out and counted (`archived_passages`) unless `include_archived` is set; `archived` and `superseded_by` say when the note itself is outdated. |
 | `write_note` | Creates a note or replaces its whole content. With `expected_hash` the write is refused if the note changed since it was read. |
 | `edit_note` | Replaces an exact piece of text (`old_text` → `new_text`). The text must occur exactly once unless `replace_all` is set. |
 | `append_note` | Adds text at the end of a note; creates the note if it does not exist. |
 | `move_path` | Moves or renames a note or a folder. |
 | `delete_path` | Deletes a note, or a folder and everything in it; returns the number of files deleted. |
 | `create_folder` | Creates an empty folder. |
-| `search` | The passages that best answer a `query`: full-text search, fused with semantic search where it is enabled (see [below](#how-search-answers)). Returns `mode` (`hybrid` or `keyword`), `results` (path, title, heading path, excerpt, day of last change), `truncated` and `tokens`. Options: `limit` (default 10, at most 50), `max_tokens` (default 2000), `neighbors` (default 0). |
+| `archive_note` | Archives a note that is outdated, or restores it (`archived: false`). With `superseded_by`: marks it as replaced by that note. With `section` or `text`: archives or restores only that passage of the note. Nothing is deleted. |
+| `search` | The passages that best answer a `query`: full-text search, fused with semantic search where it is enabled (see [below](#how-search-answers)). Returns `mode` (`hybrid` or `keyword`), `results` (path, title, heading path, excerpt, day of last change), `truncated` and `tokens`. Options: `limit` (default 10, at most 50), `max_tokens` (default 2000), `neighbors` (default 0), `include_archived` (default false). |
 | `get_links` | Outgoing links, backlinks and unresolved wiki links of a note. |
 | `recent_changes` | Latest changes in a brain (`limit` default 20): path, operation, author, interface, AI client, time (UTC). |
 
@@ -123,6 +124,37 @@ Safeguards:
   notes are not sent to any embedding service.
 - Deleted or overwritten notes stay in the brain's history and can be restored from the
   web interface.
+- `write_note` refuses to replace a note when the new content drops one of its archived
+  passages, which `read_note` leaves out by default: the AI is told to use `edit_note` or
+  `append_note`, or to read the note with `include_archived`.
+
+### Archiving instead of deleting
+
+There are 14 tools; `archive_note` is the only one soft forgetting adds. Archiving,
+restoring, "replaced by" and passages are one tool because they are one decision for the
+AI ("this is outdated") with the same arguments, and every tool description is paid for in
+each conversation. `archive_note` is a write tool: it needs the write scope and the right
+to write the note, exactly like `edit_note`. Reading archived content is not a tool but an
+argument, `include_archived`, on the two tools that read (`search` and `read_note`).
+
+- `archive_note {brain, path}` archives the note; `archived: false` restores it and
+  removes a `superseded_by` mark. Calling it twice changes nothing.
+- `superseded_by: "Folder/New note.md"` marks the note as replaced by another note of the
+  same brain. `read_note` on the old note then returns `superseded_by` (the path of the
+  new note, when the AI may read it) and a `notice` saying so.
+- `section` (a heading, as for `read_note`) or `text` (exact text that occurs once)
+  archives that passage only. With `archived: false`, any text of the archived passage
+  restores it. A passage cannot be marked as replaced by a note: "replaced by" is for
+  whole notes.
+
+By default `read_note` returns the note without its archived passages, with
+`archived_passages` (how many were left out) and a one-line `archived_notice` saying how
+to read them. `outline` and `section` work on the same visible text. The `hash` is always
+the hash of the whole file. With `include_archived` the passages come between their two
+marker lines (`<!-- memex:archived -->` … `<!-- /memex:archived -->`). `search` with
+`include_archived` also returns archived notes, marked `"archived": true`, and looks into
+archived passages by keywords (their text has no vector: semantic search works on what is
+current).
 
 ## How `search` answers
 
@@ -150,11 +182,21 @@ and stops at a budget.
   scripts written without spaces. The few fields around the results are not counted, and
   MCP sends a tool result twice (as text and as structured content); the budget is for one
   copy.
-- **Recency.** Before fusion, the score of each note in each ranking is multiplied by
-  `1 + 0.10 × 0.5^(age in days / 30)`, where the age is counted from the last modification:
-  1.10 for a note changed now, 1.05 after 30 days, 1.025 after 60, 1 for an old note. The
-  factor never exceeds 1.10, so recency only decides between notes whose scores are within
-  10 % of each other; a note that matches clearly better stays ahead whatever its age.
+- **Recency and use.** Before fusion, the score of each note in each ranking is multiplied
+  by two factors.
+  - Recency: `1 + 0.10 × 0.5^(age in days / 30)`, where the age is counted from the last
+    modification: 1.10 for a note changed now, 1.05 after 30 days, 1.025 after 60, 1 for
+    an old note.
+  - Disuse: `1 − 0.10 × (1 − 0.5^(max(0, d − 90) / 180))`, where `d` is the number of days
+    since the note was last used, that is modified or read, by a person or by an AI
+    client: 1 for 90 days, then 0.95 after 270 days, 0.925 after 450, never below 0.90.
+
+  Their product stays between 0.90 and 1.10, so the two together only decide between notes
+  whose scores are within 22 % of each other (1.10 / 0.90); a note that matches clearly
+  better stays ahead whatever its age, and no note is ever dropped from the results by
+  them: demotion reorders, it does not hide. Reads are not recorded in an encrypted brain,
+  where the last use is the last modification. The search of the web interface is not
+  reordered by either factor.
 - **Linked notes.** With `neighbors` set to 1–5 (default 0: none), each of the first three
   results lists up to that many notes it links to, then notes linking to it, as `links`
   (`path` and `title` only). They count in the budget and are the first thing dropped when

@@ -151,7 +151,7 @@ assert.match(client.getInstructions() ?? "", /brain/i);
 const { tools } = await client.listTools();
 assert.deepEqual(
   tools.map((t) => t.name).sort(),
-  ["append_note", "create_brain", "create_folder", "delete_path", "edit_note", "get_links", "list_brains", "list_directory",
+  ["append_note", "archive_note", "create_brain", "create_folder", "delete_path", "edit_note", "get_links", "list_brains", "list_directory",
    "move_path", "read_note", "recent_changes", "search", "write_note"],
 );
 for (const t of tools) assert.equal(t.inputSchema.type, "object", `${t.name} has an object schema`);
@@ -193,6 +193,25 @@ r = await call("create_folder", { brain: brain.slug, path: "Clients/Archive" });
 assert.notEqual(r.isError, true, text(r));
 r = await call("move_path", { brain: brain.slug, from: "Clients/log.md", to: "Clients/Archive/log.md" });
 assert.notEqual(r.isError, true, text(r));
+r = await call("archive_note", { brain: brain.slug, path: "Clients/Archive/log.md" });
+assert.notEqual(r.isError, true, text(r));
+r = await call("search", { brain: brain.slug, query: "first line" });
+assert.doesNotMatch(text(r), /log\.md/, "an archived note is left out of search");
+r = await call("search", { brain: brain.slug, query: "first line", include_archived: true });
+assert.match(text(r), /Clients\/Archive\/log\.md/);
+r = await call("read_note", { brain: brain.slug, path: "Clients/Archive/log.md" });
+assert.equal((r.structuredContent ?? JSON.parse(text(r))).archived, true);
+r = await call("archive_note", { brain: brain.slug, path: "Clients/Archive/log.md", archived: false });
+assert.notEqual(r.isError, true, text(r));
+r = await call("archive_note", { brain: brain.slug, path: "Clients/brief.md", text: "Updated by the AI." });
+assert.notEqual(r.isError, true, text(r));
+r = await call("read_note", { brain: brain.slug, path: "Clients/brief.md" });
+assert.doesNotMatch((r.structuredContent ?? JSON.parse(text(r))).content, /Updated by the AI/);
+assert.equal((r.structuredContent ?? JSON.parse(text(r))).archived_passages, 1);
+r = await call("archive_note", { brain: brain.slug, path: "Clients/brief.md", text: "Updated by the AI.", archived: false });
+assert.notEqual(r.isError, true, text(r));
+r = await call("archive_note", { brain: brain.slug, path: "Finance/budget.md" });
+assert.equal(r.isError, true, "archiving outside the consent must fail");
 r = await call("get_links", { brain: brain.slug, path: "Clients/contract.md" });
 assert.match(text(r), /Clients\/brief\.md/);
 r = await call("recent_changes", { brain: brain.slug, limit: 5 });

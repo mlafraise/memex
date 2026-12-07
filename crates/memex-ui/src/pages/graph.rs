@@ -349,6 +349,7 @@ pub fn GraphView() -> impl IntoView {
     let state = app();
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let data = RwSignal::new(None::<GraphData>);
+    let include_archived = RwSignal::new(false);
     let local = RwSignal::new(0usize);
     let folder =
         RwSignal::new(util::query_param(&state.route.get_untracked().1, "folder").unwrap_or_default());
@@ -363,11 +364,15 @@ pub fn GraphView() -> impl IntoView {
     Effect::new(move |_| {
         let slug = state.slug.get();
         state.seq.track();
+        let archived = include_archived.get();
         if slug.is_empty() {
             return;
         }
         spawn_local(async move {
-            match api::get::<GraphData>(&format!("/brains/{}/graph", paths::encode_segment(&slug))).await {
+            let query = if archived { "?include_archived=true" } else { "" };
+            match api::get::<GraphData>(&format!("/brains/{}/graph{query}", paths::encode_segment(&slug)))
+                .await
+            {
                 Ok(g) => {
                     if data.try_get_untracked().map(|old| old.as_ref() != Some(&g)).unwrap_or(false) {
                         data.set(Some(g));
@@ -902,6 +907,17 @@ pub fn GraphView() -> impl IntoView {
                         view! { <option value=f.clone() selected=selected>{f.clone()}</option> }
                     }).collect_view()}
                 </select>
+                <button
+                    class="btn small toggle"
+                    class:on=move || include_archived.get()
+                    type="button"
+                    data-action="include-archived"
+                    aria-pressed=move || if include_archived.get() { "true" } else { "false" }
+                    title=tr("ui-graph-include-archived-hint")
+                    on:click=move |_| include_archived.update(|on| *on = !*on)
+                >
+                    {tr("ui-graph-include-archived")}
+                </button>
                 <button class="btn small" type="button" data-action="fit" on:click=reset>{tr("ui-graph-fit")}</button>
             </div>
             <Show when=move || data.get().is_some() && shown.get().0 == 0>

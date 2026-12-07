@@ -78,6 +78,11 @@ fn commands(state: AppState) -> Vec<Item> {
             t("ui-activity"),
             Action::Go(format!("{}?view=activity", url_for(&slug, ""))),
         ));
+        out.push(command(
+            "archive",
+            t("ui-to-sort"),
+            Action::Go(format!("{}?view=to-sort", url_for(&slug, ""))),
+        ));
     }
     out.push(command("eye", t("ui-toggle-edit"), Action::EditMode));
     out.push(command("sun", t("ui-toggle-theme"), Action::Theme));

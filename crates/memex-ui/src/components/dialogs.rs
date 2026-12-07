@@ -31,6 +31,7 @@ pub fn ModalHost() -> impl IntoView {
             Modal::Move { path } => view! { <MoveTo path=path /> }.into_any(),
             Modal::Delete { path } => view! { <Delete path=path /> }.into_any(),
             Modal::Share { path } => view! { <ShareDialog path=path /> }.into_any(),
+            Modal::Supersede { path } => view! { <Supersede path=path /> }.into_any(),
             Modal::NewBrain => view! { <NewBrain /> }.into_any(),
             Modal::EncryptBrain { slug, name } => view! { <EncryptBrain slug=slug name=name /> }.into_any(),
             Modal::RecoveryKey => view! { <RecoveryKeyDialog /> }.into_any(),
@@ -274,6 +275,102 @@ fn MoveTo(path: String) -> impl IntoView {
                 <div class="dialog-actions">
                     <button class="btn" type="button" on:click=move |_| close()>{tr("ui-cancel")}</button>
                     <button class="btn primary" type="submit" disabled=move || busy.get() || chosen.get().is_none()>{tr("ui-move-here")}</button>
+                </div>
+            </form>
+        </Dialog>
+    }
+}
+
+/// Says which note replaces `path`: search then leaves the old one out
+/// and its readers are pointed to the new one.
+#[component]
+fn Supersede(path: String) -> impl IntoView {
+    let state = app();
+    let filter = RwSignal::new(String::new());
+    let chosen = RwSignal::new(None::<String>);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let path = StoredValue::new(path);
+
+    let targets = Memo::new(move |_| {
+        let from = path.get_value();
+        state.tree.with(|t| {
+            t.iter()
+                .filter(|e| !e.is_dir && !e.archived && e.path != from && paths::is_markdown(&e.path))
+                .map(|e| e.path.clone())
+                .collect::<Vec<String>>()
+        })
+    });
+
+    let submit = move |e: SubmitEvent| {
+        e.prevent_default();
+        let Some(by) = chosen.get_untracked() else { return };
+        busy.set(true);
+        let slug = state.slug.get_untracked();
+        let body = json!({ "path": path.get_value(), "by": by });
+        spawn_local(async move {
+            match api::exec("POST", &brain_api(&slug, "/supersede"), Some(&body)).await {
+                Ok(()) => {
+                    state.success(tu("ui-toast-superseded"));
+                    state.load_tree().await;
+                    close();
+                }
+                Err(e) => error.set(Some(e.text())),
+            }
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <Dialog title=Signal::derive(move || ta("ui-supersede-title", &[("name", paths::title_of(&path.get_value()))])) on_close=move |_| close()>
+            <form class="form" data-dialog="supersede" on:submit=submit>
+                <p class="muted" style="margin:0">{tr("ui-supersede-hint")}</p>
+                <input type="search" placeholder=tr("ui-filter-notes") aria-label=tr("ui-filter-notes") bind:value=filter />
+                <div class="list" role="listbox" aria-label=tr("ui-supersede") style="max-height:40vh;overflow:auto">
+                    {move || {
+                        let needle = filter.get().to_lowercase();
+                        let list: Vec<String> = targets
+                            .get()
+                            .into_iter()
+                            .filter(|p| needle.is_empty() || p.to_lowercase().contains(&needle))
+                            .take(200)
+                            .collect();
+                        if list.is_empty() {
+                            return view! { <p class="info-empty" style="padding:12px 14px">{tr("ui-supersede-none")}</p> }.into_any();
+                        }
+                        list.into_iter()
+                            .map(|note| {
+                                let title = paths::title_of(&note).to_string();
+                                let dir = paths::parent(&note).to_string();
+                                let n = StoredValue::new(note);
+                                view! {
+                                    <button
+                                        class="list-row"
+                                        type="button"
+                                        role="option"
+                                        style="min-height:38px"
+                                        data-path=n.get_value()
+                                        aria-selected=move || if chosen.get() == Some(n.get_value()) { "true" } else { "false" }
+                                        on:click=move |_| chosen.set(Some(n.get_value()))
+                                    >
+                                        <span class="grow" style="display:flex;flex-direction:column;min-width:0;text-align:left">
+                                            <span class="title">{title}</span>
+                                            <span class="muted" style="font-size:12px">{dir}</span>
+                                        </span>
+                                        <Show when=move || chosen.get() == Some(n.get_value())>
+                                            <span class="meta" style="color:var(--accent-text)">{icon("check")}</span>
+                                        </Show>
+                                    </button>
+                                }
+                            })
+                            .collect_view()
+                            .into_any()
+                    }}
+                </div>
+                <FormError error=error />
+                <div class="dialog-actions">
+                    <button class="btn" type="button" on:click=move |_| close()>{tr("ui-cancel")}</button>
+                    <button class="btn primary" type="submit" disabled=move || busy.get() || chosen.get().is_none()>{tr("ui-supersede-confirm")}</button>
                 </div>
             </form>
         </Dialog>

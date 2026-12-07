@@ -10,7 +10,6 @@
 //! finds the same difference again.
 
 use crate::{Event, Service};
-use memex_core::perm::Access;
 use memex_core::{content_hash, Brain, Error, ErrorKind, NotePath, Principal, Result};
 use memex_embed::fusion::{reciprocal_rank_fusion, RRF_K};
 use memex_embed::{
@@ -983,7 +982,9 @@ impl Service {
                         lock(&semantic.skipped).insert((brain.id.clone(), path.clone(), hash));
                         continue;
                     };
-                    let text = &text[..floor_boundary(text, MAX_TEXT_BYTES)];
+                    // Archived passages are not embedded.
+                    let text = crate::archive::searchable_text(path, std::borrow::Cow::Borrowed(text));
+                    let text = &text[..floor_boundary(&text, MAX_TEXT_BYTES)];
                     let title = context_title(path, text);
                     let tags = links::extract_tags(text);
                     let chunks = chunk_markdown(text, &NoteContext { title: &title, tags: &tags }, &options);
@@ -1015,11 +1016,13 @@ impl Service {
         Ok((report, retry_at))
     }
 
-    /// Best passage per readable note, best first: `(path, score, byte range)`.
+    /// Best passage per note that `allow` lets through, best first:
+    /// `(path, score, byte range)`. The range is counted in the text that
+    /// was embedded, which leaves archived passages out.
     pub(crate) fn semantic_ranked(
         &self,
         brain: &Brain,
-        access: &Access,
+        allow: &dyn Fn(&str) -> bool,
         embedder: &dyn Embedder,
         query: &str,
         limit: usize,
@@ -1036,7 +1039,7 @@ impl Service {
         // Rights are resolved once per note, and chunks of notes the caller
         // cannot read are not scored at all: hidden content influences
         // neither the ranking nor, beyond this check, the time it takes.
-        let readable: Vec<bool> = vectors.paths.iter().map(|path| access.can_read(path)).collect();
+        let readable: Vec<bool> = vectors.paths.iter().map(|path| allow(path)).collect();
         let scores = vector::scores(&vectors.data, vectors.dim, &query_vector, &|row| {
             readable[vectors.rows[row].0 as usize]
         });
@@ -1070,7 +1073,7 @@ impl Service {
     /// when the note disappeared since it was embedded.
     fn passage(&self, brain: &Brain, path: &str, range: &std::ops::Range<usize>) -> Option<(String, String)> {
         let bytes = self.vault(brain).ok()?.read(&NotePath::parse(path).ok()?).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = crate::archive::searchable_text(path, String::from_utf8_lossy(&bytes));
         let title = links::title_of(path, &text);
         // The offsets describe the version that was embedded. If the note
         // changed since, they may point elsewhere: clamp, never panic.
@@ -1103,7 +1106,8 @@ impl Service {
                 "semantic search is not enabled on this server",
             )
         })?;
-        let ranked = self.semantic_ranked(&brain, &access, embedder.as_ref(), query, limit.clamp(1, 100))?;
+        let allow = self.searchable(&brain, &access, false)?;
+        let ranked = self.semantic_ranked(&brain, &allow, embedder.as_ref(), query, limit.clamp(1, 100))?;
         Ok(ranked
             .into_iter()
             .filter_map(|(path, score, range)| {
@@ -1119,6 +1123,9 @@ impl Service {
     /// `mode` `None` means hybrid when semantic search is available and
     /// keyword otherwise. Asking for `semantic` or `hybrid` when it is not
     /// available falls back to `keyword`; the answer says which mode ran.
+    ///
+    /// Archived notes, notes replaced by another and archived passages are
+    /// left out: see [`Service::search_in`].
     pub fn search_with(
         &self,
         p: &Principal,
@@ -1127,7 +1134,24 @@ impl Service {
         limit: usize,
         mode: Option<SearchMode>,
     ) -> Result<SearchResults> {
+        self.search_in(p, brain_id, query, limit, mode, false)
+    }
+
+    /// [`Service::search_with`], also looking in what is archived when
+    /// `include_archived` is set. Archived passages are found by their
+    /// words only: they have no vectors.
+    pub fn search_in(
+        &self,
+        p: &Principal,
+        brain_id: &str,
+        query: &str,
+        limit: usize,
+        mode: Option<SearchMode>,
+        include_archived: bool,
+    ) -> Result<SearchResults> {
         let (brain, access) = self.open_brain(p, brain_id)?;
+        let scope = if include_archived { memex_search::Scope::All } else { memex_search::Scope::Live };
+        let allow = self.searchable(&brain, &access, include_archived)?;
         let limit = limit.clamp(1, 100);
         let embedder = self.semantic.embedder().filter(|_| self.semantic.available());
         let semantic_available = embedder.is_some();
@@ -1136,7 +1160,8 @@ impl Service {
             (Some(mode), Some(_)) => mode,
             (None, Some(_)) => SearchMode::Hybrid,
         };
-        let keyword = |depth: usize| self.index(&brain)?.search(query, depth, &|path| access.can_read(path));
+        let keyword =
+            |depth: usize| self.index(&brain)?.search_in(scope, query, depth, &|path| access.can_read(path));
         let from_keyword = |hit: memex_search::Hit, matched: MatchKind, score: f32| SearchHit {
             path: hit.path,
             title: hit.title,
@@ -1152,7 +1177,7 @@ impl Service {
 
         let hits = match (mode, embedder) {
             (SearchMode::Semantic, Some(embedder)) => self
-                .semantic_ranked(&brain, &access, embedder.as_ref(), query, limit)?
+                .semantic_ranked(&brain, &allow, embedder.as_ref(), query, limit)?
                 .into_iter()
                 .filter_map(|(path, score, range)| from_semantic(path, score, &range))
                 .collect(),
@@ -1162,7 +1187,7 @@ impl Service {
                 // by a single side.
                 let depth = (limit * 3).clamp(30, 150);
                 let keyword_hits = keyword(depth)?;
-                let semantic_hits = self.semantic_ranked(&brain, &access, embedder.as_ref(), query, depth)?;
+                let semantic_hits = self.semantic_ranked(&brain, &allow, embedder.as_ref(), query, depth)?;
                 let keyword_paths: Vec<&str> = keyword_hits.iter().map(|h| h.path.as_str()).collect();
                 let semantic_paths: Vec<&str> = semantic_hits.iter().map(|h| h.0.as_str()).collect();
                 let fused = reciprocal_rank_fusion(&[&keyword_paths, &semantic_paths], RRF_K);

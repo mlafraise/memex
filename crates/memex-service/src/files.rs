@@ -23,6 +23,9 @@ pub struct TreeEntry {
     pub level: Level,
     /// The folder has rights of its own (it does not simply inherit).
     pub restricted: bool,
+    /// The note is archived, or replaced by another note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +124,7 @@ pub(crate) fn is_text_path(path: &str) -> bool {
     [".md", ".markdown", ".txt", ".canvas"].iter().any(|ext| lower.ends_with(ext))
 }
 
-fn forbidden_or_missing(access: &Access, path: &NotePath) -> Error {
+pub(crate) fn forbidden_or_missing(access: &Access, path: &NotePath) -> Error {
     // Do not reveal whether an unreadable path exists.
     if access.can_read(path.as_str()) {
         Error::forbidden()
@@ -240,6 +243,15 @@ impl Service {
             _ => self.store.record_changes(&brain.id, &new)?,
         };
         self.index_ops(brain, &ops);
+        // What is known of the reads of a note follows it when it moves
+        // and goes when it is deleted.
+        for op in &ops {
+            if let FileOp::Delete { path } = op {
+                let to =
+                    options.moves.iter().find(|(from, _)| from == path.as_str()).map(|(_, to)| to.as_str());
+                self.reads_moved(brain, path.as_str(), to);
+            }
+        }
         for change in &changes {
             self.emit(Event::Changed { brain_id: brain.id.clone(), change: change.clone() });
         }
@@ -300,12 +312,14 @@ impl Service {
             updated_by: None,
             level: access.level(path),
             restricted: granted.contains(path) && access.can_read(path),
+            archived: false,
         };
         for d in vault.scan()?.into_iter().filter(|e| e.is_dir) {
             if access.can_see_dir(&d.path) {
                 out.insert(d.path.clone(), dir_entry(&d.path));
             }
         }
+        let archived = self.archived_notes(&brain)?;
         for f in self.store.list_files(&brain.id)? {
             if !access.can_read(&f.path) {
                 continue;
@@ -320,13 +334,14 @@ impl Service {
                 f.path.clone(),
                 TreeEntry {
                     level: access.level(&f.path),
-                    path: f.path,
                     is_dir: false,
                     size: f.size,
                     hash: Some(f.hash),
                     updated_at: f.updated_at,
                     updated_by: f.updated_by,
                     restricted: false,
+                    archived: archived.contains(&f.path),
+                    path: f.path,
                 },
             );
         }
@@ -342,6 +357,7 @@ impl Service {
         let meta = self.store.get_file(&brain.id, path.as_str())?.ok_or_else(|| Error::not_found("file"))?;
         let bytes = self.vault(&brain)?.read(&path)?;
         self.store.mark_read(&brain.id, Some(path.as_str()))?;
+        self.note_read(p, &brain, path.as_str());
         Ok(FileContent { meta, bytes })
     }
 

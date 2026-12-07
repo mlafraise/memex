@@ -93,7 +93,8 @@ The model is data, not code, but it is still checked:
 1. **Chunks.** Each Markdown or text note is cut into passages of about 250
    tokens: never across a heading, at sentence boundaries, code blocks kept
    whole when they are small enough, with a short overlap between
-   consecutive passages of a section. YAML front matter is not embedded;
+   consecutive passages of a section. YAML front matter is not embedded,
+   nor are the archived passages of a note ([soft forgetting](api.md#soft-forgetting));
    the note's title, the headings above the passage and the note's tags are
    put in front of each passage before it goes to the model.
 2. **Vectors.** One row per passage in the `embeddings` table of the

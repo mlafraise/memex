@@ -289,8 +289,69 @@ Add an entry when a change settles a question a future reader would ask.
   same endpoint answers with the same hits; asking for an unavailable mode
   falls back rather than failing, and the answer names the mode used.
 
+## Soft forgetting
+
+Forgetting demotes, it never deletes: nothing here removes or rewrites the
+text of a note on its own, and nothing is archived without someone asking.
+
+- **The state is in the Markdown.** A note is archived by `archived: true`
+  in its front matter, replaced by `superseded_by: "[[Folder/Note]]"`, and a
+  passage is archived by two marker lines around it. The alternatives were a
+  table of the server or a side file. In the file, an archive action is an
+  ordinary write, and everything that already handles writes handles it:
+  it syncs to replicas like any edit, survives export, import and a life in
+  Obsidian (which shows the two properties, the second as a link), is one
+  entry of the history, obeys the same permissions, and puts nothing new on
+  the disk of an encrypted brain. What the server keeps beside it is derived
+  and can be rebuilt: the search index knows which documents are archived.
+- **The marker is an HTML comment alone on its line**:
+  `<!-- memex:archived -->` … `<!-- /memex:archived -->`. It is invisible in
+  every Markdown renderer, Obsidian included, and it does not touch the lines
+  it surrounds, so a concurrent edit inside the passage merges cleanly.
+  Obsidian's `%%` comments would hide the text there and break across
+  blank lines; a callout would prefix every line (every line then conflicts
+  with a concurrent edit) and cannot hold a heading.
+- **Malformed markers hide nothing.** Markers in a code block or in the
+  front matter are text. A start pairs with the next unpaired end; a marker
+  that pairs with nothing is ignored and the note reads in full. Losing a
+  marker in a merge therefore shows more text, never less. The rules are in
+  one small crate without dependencies, `memex-archive`, shared by the
+  server and the web app.
+- **Archived passages have no vector.** Search works on the text without
+  them: the full-text index holds two documents for a note with archived
+  passages (what is current, and everything), and vectors are computed on
+  what is current. Asking for archived content finds archived passages by
+  their words only.
+- **Only notes and passages are archived, not folders.** A folder has no
+  file to carry the state, and the owner asked for lines rather than folders.
+- **"Replaced by" is for whole notes.** A passage can be archived but not
+  marked as replaced by a note: the marker would need an argument, and a
+  link written next to the passage says the same thing in plain Markdown.
+- **Demotion by use is bounded** (the numbers are in [mcp.md](mcp.md)): a
+  note nobody modified or read for 90 days loses at most 10 % of its score,
+  over a long time. It reorders near ties and never removes a result, so an
+  exact match is never hidden by it.
+- **Reads are recorded in memory and written in batches**, at most every
+  30 seconds, in one transaction: reading a note never costs a write. One
+  row per note read (when, how many times), in a table that is not part of
+  the content: it does not sync, and losing the last half minute in a crash
+  loses nothing that matters. Reads by people and by AI clients count the
+  same; sync does not count.
+- **Nothing is recorded for an encrypted brain.** Which notes are read, and
+  when, would be new clear metadata next to a brain whose paths are
+  encrypted, and an encrypted table of reads would be one more thing to
+  re-encrypt and to reason about. So an encrypted brain has no reads: its
+  "to sort" list and its demotion use the last modification only, and the
+  app says so.
+- **The search index is rebuilt when its format changes.** This version
+  adds a field to it. A plain index that is found in an older format is
+  emptied and filled again the first time its brain is opened; an encrypted
+  one already was, when unlocked.
+
 ## Sync
 
+- **Archiving needs nothing from the protocol.** An archived note or passage
+  is a change of content; replicas receive it like any other.
 - **A scope fingerprint replaces "rights changed" bookkeeping.** Instead of
   logging synthetic events per user, every sync answer carries a hash of the
   caller's rights; when it changes, the client takes a snapshot.
@@ -374,6 +435,10 @@ Add an entry when a change settles a question a future reader would ask.
 - **PDFs open in a new tab** instead of inline: file responses are sandboxed
   and cannot be framed, which is what keeps uploaded files from running
   script on the app's origin.
+- **Archiving in the editor is an edit.** Archiving the selected lines there
+  adds the two marker lines to the text being edited, saved with the rest;
+  archiving a note, or restoring a passage from the reading view, is an
+  action of its own with its own entry in the history.
 - **Presence is inferred from real changes.** "Claude is writing…" appears
   when another author changed the note in the last minute; there is no
   separate presence protocol.

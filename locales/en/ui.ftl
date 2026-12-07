@@ -836,3 +836,54 @@ ui-move-done = “{ $brain }” was copied to { $space }.
 ui-move-done-moved = “{ $brain }” was moved to { $space }.
 ui-move-done-hint = Every file was verified.
 ui-move-failed = “{ $brain }” could not be copied to { $space }.
+
+# --- Soft forgetting ---
+ui-archive = Archive
+ui-archived = Archived
+ui-restore = Restore
+ui-restore-note = Restore from the archive
+ui-archived-show = Show archived notes
+ui-archived-hide = Hide archived notes
+ui-note-archived = This note is archived. It stays here, but search and the graph leave it out.
+ui-toast-archived = { $n ->
+    [one] Note archived. Nothing was deleted.
+   *[other] { $n } notes archived. Nothing was deleted.
+}
+ui-toast-restored = { $n ->
+    [one] Note restored.
+   *[other] { $n } notes restored.
+}
+ui-supersede = Replaced by…
+ui-supersede-title = Which note replaces “{ $name }”?
+ui-supersede-hint = The old note stays here. Search leaves it out, and whoever opens it is pointed to the new one.
+ui-supersede-none = No other note.
+ui-supersede-confirm = Mark as replaced
+ui-toast-superseded = Marked as replaced.
+ui-superseded-by = This note was replaced by
+ui-superseded-by-missing = This note was replaced by “{ $name }”, which is not here.
+ui-filter-notes = Filter notes
+ui-archived-passage = Archived passage
+ui-archive-selection = Archive the selected lines, or restore them (on a heading: its whole section)
+ui-passage-archived = Passage archived. It stays in the note.
+ui-passage-restored = Passage restored.
+ui-search-include-archived = Include archived notes and passages
+ui-graph-include-archived = Archived notes
+ui-graph-include-archived-hint = Also show archived notes and their links
+ui-to-sort = To sort
+ui-to-sort-hint = Notes that nobody modified or opened for { $days } days. Archive what is no longer current: nothing is deleted, and nothing is archived for you.
+ui-to-sort-hint-encrypted = Notes that nobody modified for { $days } days. This brain is encrypted, so Memex does not record which notes are opened. Archive what is no longer current: nothing is deleted.
+ui-to-sort-none = Nothing to sort.
+ui-to-sort-pick = Select “{ $name }”
+ui-to-sort-modified = modified { $when }
+ui-to-sort-read = opened { $when } ({ $n }×)
+ui-to-sort-never-read = no recorded opening
+ui-to-sort-count = { $n ->
+    [one] 1 note
+   *[other] { $n } notes
+} · { $picked } selected
+ui-to-sort-more = { $n ->
+    [one] And 1 more.
+   *[other] And { $n } more.
+}
+ui-select-all = Select all
+ui-archive-selected = Archive the selection ({ $n })

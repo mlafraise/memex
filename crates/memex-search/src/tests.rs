@@ -750,3 +750,83 @@ fn a_damaged_encrypted_index_is_recreated_only_with_its_key() {
     drop(index);
     assert_eq!(SearchIndex::open_encrypted(dir.path(), key).unwrap().len(), 1);
 }
+
+fn paths_in(index: &SearchIndex, scope: Scope, query: &str) -> Vec<String> {
+    sorted(index.search_in(scope, query, 50, &all).unwrap().into_iter().map(|h| h.path).collect())
+}
+
+#[test]
+fn archived_notes_are_found_only_when_asked_for() {
+    let (_dir, index) = new_index();
+    index.upsert("live.md", "# Live\nzanzibar plan").unwrap();
+    index.upsert("old.md", "---\narchived: true\n---\n# Old\nzanzibar plan").unwrap();
+    index.upsert("replaced.md", "---\nsuperseded_by: \"[[live]]\"\n---\nzanzibar draft").unwrap();
+    // Front matter means nothing in a file that is not a note.
+    index.upsert("data.txt", "---\narchived: true\n---\nzanzibar numbers").unwrap();
+    assert_eq!(sorted(paths(&index, "zanzibar")), ["data.txt", "live.md"]);
+    assert_eq!(paths_in(&index, Scope::All, "zanzibar"), ["data.txt", "live.md", "old.md", "replaced.md"]);
+    assert_eq!(sorted(index.archived_paths().unwrap()), ["old.md", "replaced.md"]);
+    // Restored: back in the default scope, and no longer listed.
+    index.upsert("old.md", "# Old\nzanzibar plan").unwrap();
+    assert_eq!(sorted(paths(&index, "zanzibar")), ["data.txt", "live.md", "old.md"]);
+    assert_eq!(index.archived_paths().unwrap(), ["replaced.md"]);
+    index.remove("replaced.md").unwrap();
+    assert!(index.archived_paths().unwrap().is_empty());
+}
+
+#[test]
+fn archived_passages_neither_match_nor_show_unless_asked_for() {
+    let (_dir, index) = new_index();
+    let note = format!(
+        "# Trip\ncurrent budget is 900\n{}\nformer budget was zanzibar 400\n{}\nend\n",
+        memex_archive::START_MARKER,
+        memex_archive::END_MARKER
+    );
+    index.upsert("trip.md", &note).unwrap();
+    assert!(paths(&index, "zanzibar").is_empty());
+    assert_eq!(paths_in(&index, Scope::All, "zanzibar"), ["trip.md"]);
+    // The visible text still matches, once, with an excerpt cut from it.
+    let live = index.search("budget", 10, &all).unwrap();
+    assert_eq!(live.len(), 1);
+    assert!(live[0].snippet.contains("900") && !live[0].snippet.contains("400"), "{}", live[0].snippet);
+    let everything = index.search_in(Scope::All, "budget", 10, &all).unwrap();
+    assert_eq!(everything.len(), 1);
+    assert_eq!(index.title("trip.md").unwrap().as_deref(), Some("Trip"));
+    // Replacing and removing the note leaves no document behind.
+    index.upsert("trip.md", "# Trip\nnothing archived").unwrap();
+    assert_eq!(index.len(), 1);
+    assert!(paths_in(&index, Scope::All, "zanzibar").is_empty());
+    index.upsert("trip.md", &note).unwrap();
+    index.remove("trip.md").unwrap();
+    assert!(index.is_empty());
+}
+
+#[test]
+fn the_scope_does_not_change_the_scores() {
+    let (_dir, index) = new_index();
+    index.upsert("a.md", "alpha beta").unwrap();
+    index.upsert("b.md", "alpha alpha gamma").unwrap();
+    let live = index.search_ranked("alpha", 10, &all).unwrap();
+    let everything = index.search_ranked_in(Scope::All, "alpha", 10, &all).unwrap();
+    assert_eq!(live, everything);
+    assert!(live.iter().all(|hit| hit.score > 0.0));
+}
+
+#[test]
+fn an_index_recreated_empty_asks_to_be_fed() {
+    let dir = TempDir::new().unwrap();
+    {
+        let index = SearchIndex::open(dir.path()).unwrap();
+        index.upsert("a.md", "contenu").unwrap();
+    }
+    // A new index, and one that opens, ask for nothing.
+    assert!(!needs_rebuild(dir.path()));
+    std::fs::write(dir.path().join("meta.json"), b"{ not json at all").unwrap();
+    let index = SearchIndex::open(dir.path()).unwrap();
+    assert!(index.is_empty());
+    assert!(needs_rebuild(dir.path()));
+    mark_rebuilt(dir.path()).unwrap();
+    drop(index);
+    SearchIndex::open(dir.path()).unwrap();
+    assert!(!needs_rebuild(dir.path()));
+}

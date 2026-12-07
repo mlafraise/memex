@@ -680,3 +680,47 @@ fn an_encrypted_history_is_compacted_without_its_key() {
     }
     assert!(read(svc, &e.owner, &brain, &note).unwrap().contains("typed 11 times"));
 }
+
+/// Soft forgetting puts nothing new on the disk of an encrypted brain:
+/// the archived state is in the notes, and reads are not recorded.
+#[test]
+fn archiving_works_and_leaves_no_trace_of_what_is_read() {
+    let e = env();
+    let reads = |svc: &Service| svc.store.count_reads().unwrap();
+    // A clear brain first: its reads are recorded, and go when it is encrypted.
+    let (clear, _) = clear_brain(&e);
+    let note = format!("{FOLDER}/{NAME}.md");
+    read(&e.svc, &e.owner, &clear, &note).unwrap();
+    e.svc.flush_reads().unwrap();
+    assert_eq!(reads(&e.svc), 1);
+    read(&e.svc, &e.owner, &clear, &note).unwrap();
+    e.svc.encrypt_brain(&e.owner, &clear.id).unwrap();
+    e.svc.flush_reads().unwrap();
+    assert_eq!(reads(&e.svc), 0);
+
+    let brain = seeded(&e, true);
+    for _ in 0..3 {
+        read(&e.svc, &e.owner, &brain, &note).unwrap();
+    }
+    e.svc.set_archived(&e.owner, &brain.id, std::slice::from_ref(&note), true).unwrap();
+    let sel = crate::PassageSelector::Text("Nothing special.".into());
+    e.svc.archive_passage(&e.owner, &brain.id, "other.md", &sel, None).unwrap();
+    e.svc.flush_reads().unwrap();
+    assert_eq!(reads(&e.svc), 0);
+    // It behaves as in a clear brain.
+    assert!(read(&e.svc, &e.owner, &brain, &note).unwrap().starts_with("---\narchived: true\n---\n"));
+    let hits = |query: &str, include: bool| {
+        e.svc.search_in(&e.owner, &brain.id, query, 10, None, include).unwrap().hits.len()
+    };
+    assert_eq!((hits(BODY, false), hits(BODY, true)), (0, 1));
+    assert_eq!((hits("special", false), hits("special", true)), (0, 1));
+    assert!(e.svc.tree(&e.owner, &brain.id).unwrap().iter().any(|t| t.path == note && t.archived));
+    let sorting = e.svc.to_sort(&e.owner, &brain.id, Some(1), 10, memex_core::now() + 10 * 86_400).unwrap();
+    assert!(!sorting.reads_recorded);
+    assert_eq!(sorting.notes.iter().map(|n| n.path.as_str()).collect::<Vec<_>>(), ["other.md"]);
+    // Nothing of it is readable on the disk: no name, no text, no marker.
+    e.svc.store.scrub_free_space().unwrap();
+    for marker in [FOLDER, NAME, BODY, "archived", "special"] {
+        assert_eq!(places(e.dir.path(), marker), Vec::<String>::new(), "{marker} is readable");
+    }
+}

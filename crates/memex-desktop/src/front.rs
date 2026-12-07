@@ -697,6 +697,11 @@ mod tests {
             (Method::PUT, "brains/b1/files/a.md"),
             (Method::GET, "brains/b1/history/a.md"),
             (Method::GET, "brains/b1/search"),
+            // Archiving is a change of content like any other.
+            (Method::POST, "brains/b1/archive"),
+            (Method::POST, "brains/b1/archive/passage"),
+            (Method::POST, "brains/b1/supersede"),
+            (Method::GET, "brains/b1/to-sort"),
             // Brains are created, renamed, measured and exported here.
             (Method::POST, "brains"),
             (Method::PATCH, "brains/b1"),
@@ -753,6 +758,10 @@ mod tests {
             (Method::GET, "brains/b1/search"),
             (Method::GET, "brains/b1/graph"),
             (Method::GET, "brains/b1/changes"),
+            (Method::POST, "brains/b1/archive"),
+            (Method::POST, "brains/b1/archive/passage"),
+            (Method::POST, "brains/b1/supersede"),
+            (Method::GET, "brains/b1/to-sort"),
         ] {
             assert_eq!(to(method.clone(), path), Target::Local, "{method} {path}");
         }

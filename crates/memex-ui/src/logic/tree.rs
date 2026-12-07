@@ -16,6 +16,8 @@ pub struct Row {
     pub expanded: bool,
     /// Files underneath (folders only).
     pub file_count: usize,
+    /// A note that is archived or replaced by another.
+    pub archived: bool,
 }
 
 /// Adds the folders that are implied by a path but missing from the list
@@ -98,6 +100,7 @@ pub fn rows(entries: &[TreeEntry], expanded: &HashSet<String>) -> Vec<Row> {
                 restricted: e.restricted,
                 expanded: open,
                 file_count: counts.get(&e.path).copied().unwrap_or(0),
+                archived: e.archived,
             });
             if open {
                 walk(&e.path, depth + 1, map, counts, expanded, out);

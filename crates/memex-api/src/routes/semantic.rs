@@ -24,6 +24,8 @@ pub struct SearchQuery {
     q: String,
     limit: Option<usize>,
     mode: Option<String>,
+    /// Also search archived notes and passages.
+    include_archived: Option<String>,
 }
 
 /// `GET /brains/{brain}/search`: keyword, semantic or hybrid.
@@ -40,8 +42,9 @@ pub async fn search(
         Some("hybrid") => Some(SearchMode::Hybrid),
         Some(_) => return Err(invalid("mode must be keyword, semantic or hybrid")),
     };
+    let include = super::brains::flag(q.include_archived.as_deref());
     let results = state
-        .run(move |svc| svc.search_with(&caller.principal, &brain, &q.q, q.limit.unwrap_or(20), mode))
+        .run(move |svc| svc.search_in(&caller.principal, &brain, &q.q, q.limit.unwrap_or(20), mode, include))
         .await?;
     Ok(Json(json!(results)))
 }

@@ -8,7 +8,7 @@
 use axum::http::request::Parts;
 use memex_core::{Error, ErrorKind, Principal};
 use memex_service::retrieve::{self, estimate_tokens, RetrieveOptions};
-use memex_service::{Service, WriteMode, WriteOutcome};
+use memex_service::{PassageSelector, Service, WriteMode, WriteOutcome};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
@@ -41,6 +41,9 @@ add such links when you write; `get_links` shows the links and backlinks of a no
 - When you do use `write_note` on an existing note, pass the `expected_hash` you got from `read_note` \
 so that you never overwrite an edit made by someone else in the meantime. On a conflict, read the \
 note again and redo your change.
+- Nothing is forgotten by deleting. When a note or a passage is outdated, use `archive_note`: it \
+stays in the brain and can be restored, but `search` and `read_note` leave it out unless you pass \
+`include_archived`. When a newer note replaces an old one, pass `superseded_by`.
 - Every change you make is recorded in the history under the user's name and yours.";
 
 /// Why a tool call failed, as reported to the model.
@@ -168,6 +171,34 @@ struct ReadNoteParams {
     /// path such as `Travel > Expenses` when several headings share the title.
     #[serde(default)]
     section: Option<String>,
+    /// When true, also return the archived passages of the note, between their marker lines.
+    /// Default: false.
+    #[serde(default)]
+    include_archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ArchiveNoteParams {
+    /// Brain id or slug, as returned by `list_brains`.
+    brain: String,
+    /// Path of the note relative to the brain root (for example `Clients/Martin/brief.md`).
+    path: String,
+    /// True to archive (the default), false to restore.
+    #[serde(default)]
+    archived: Option<bool>,
+    /// Path of the note of the same brain that replaces this one. Whoever reads the old note is
+    /// pointed to it. Restoring the note removes the mark.
+    #[serde(default)]
+    superseded_by: Option<String>,
+    /// Act on one section instead of the whole note: a heading title, or a path such as
+    /// `Travel > Expenses`. The section is archived with its sub-sections.
+    #[serde(default)]
+    section: Option<String>,
+    /// Act on a passage instead of the whole note: exact text that occurs once in the note. The
+    /// lines holding it are archived; to restore, any text of the archived passage will do.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -245,6 +276,10 @@ struct SearchParams {
     /// 0, at most 5).
     #[serde(default)]
     neighbors: Option<u32>,
+    /// When true, also search archived notes, notes replaced by another, and archived passages.
+    /// Default: false.
+    #[serde(default)]
+    include_archived: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -308,7 +343,7 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "List the folders and files under a folder of a brain. Files come with their size in bytes, content hash, last modification time and author, and your permission level on them.",
+        description = "List the folders and files under a folder of a brain. Files come with their size in bytes, content hash, last modification time and author, and your permission level on them; archived notes are marked `archived`.",
         annotations(title = "List directory", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_directory(
@@ -342,7 +377,7 @@ impl MemexServer {
                     if e.is_dir {
                         json!({ "path": e.path, "type": "folder", "level": e.level.as_str() })
                     } else {
-                        json!({
+                        let mut entry = json!({
                             "path": e.path,
                             "type": "file",
                             "size": e.size,
@@ -350,7 +385,11 @@ impl MemexServer {
                             "updated_at": iso8601(e.updated_at),
                             "updated_by": e.updated_by,
                             "level": e.level.as_str(),
-                        })
+                        });
+                        if e.archived {
+                            entry["archived"] = json!(true);
+                        }
+                        entry
                     }
                 })
                 .collect();
@@ -360,7 +399,7 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "Read a note: its text, its content hash (pass it as `expected_hash` to `write_note`), and when and by whom it was last changed. For a long note, set `outline` to get only its headings with their size in tokens, then `section` to read one of them.",
+        description = "Read a note: its text, its content hash (pass it as `expected_hash` to `write_note`), and when and by whom it was last changed. For a long note, set `outline` to get only its headings with their size in tokens, then `section` to read one of them. Archived passages are left out and counted in `archived_passages` (pass `include_archived` to get them); `archived` and `superseded_by` tell when the note itself is outdated.",
         annotations(title = "Read note", read_only_hint = true, open_world_hint = false)
     )]
     async fn read_note(
@@ -371,12 +410,24 @@ impl MemexServer {
         self.run(&context, move |service, p| {
             let file = service.read(p, &args.brain, &args.path)?;
             let size = file.bytes.len();
-            let Ok(content) = String::from_utf8(file.bytes) else {
+            let Ok(full) = String::from_utf8(file.bytes) else {
                 return fail(format!(
                     "error-binary-file: {} is a binary file ({size} bytes) and cannot be read as text",
                     file.meta.path
                 ));
             };
+            let is_note = is_markdown(&file.meta.path);
+            let state = if is_note { memex_archive::note_state(&full) } else { Default::default() };
+            let left_out = if is_note && !args.include_archived.unwrap_or(false) {
+                memex_archive::passages(&full).len()
+            } else {
+                0
+            };
+            let replaced_by = match &state.superseded_by {
+                Some(_) => service.superseding_note(p, &args.brain, &file.meta.path, &full)?,
+                None => None,
+            };
+            let content = if left_out > 0 { memex_archive::visible(&full).into_owned() } else { full };
             let wanted = args.section.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let mut result = json!({
                 "path": file.meta.path,
@@ -385,6 +436,22 @@ impl MemexServer {
                 "updated_at": iso8601(file.meta.updated_at),
                 "updated_by": file.meta.updated_by,
             });
+            // A replaced note is archived as far as a reader is concerned.
+            if state.shelved() {
+                result["archived"] = json!(true);
+                result["notice"] = json!("This note is archived: it may be outdated.");
+            }
+            if let Some(by) = replaced_by {
+                result["superseded_by"] = json!(by);
+                result["notice"] =
+                    json!(format!("This note is outdated: it was replaced by {by}. Read that note instead."));
+            }
+            if left_out > 0 {
+                result["archived_passages"] = json!(left_out);
+                result["archived_notice"] = json!(format!(
+                    "{left_out} archived passage(s) of this note were left out. Pass `include_archived` to read them; change the note with `edit_note` or `append_note`, not `write_note`."
+                ));
+            }
             if args.outline.unwrap_or(false) {
                 if wanted.is_some() {
                     return fail("error-invalid: pass `outline` or `section`, not both");
@@ -464,6 +531,19 @@ impl MemexServer {
                 // rather than silently replace their version.
                 None => WriteMode::Create,
             };
+            if existed && is_markdown(&args.path) {
+                // `read_note` leaves archived passages out: a rewrite made
+                // from what it returned would delete them without a word.
+                let current = service.read(p, &args.brain, &args.path)?;
+                let lost = std::str::from_utf8(&current.bytes)
+                    .map_or(0, |old| memex_archive::missing_passages(old, &args.content));
+                if lost > 0 {
+                    return fail(format!(
+                        "error-archived-passages: this would delete {lost} archived passage(s) of {} that `read_note` left out. Nothing was written. Change the note with `edit_note` or `append_note`, or read it with `include_archived` and keep the passages between their marker lines; to remove one for good, restore it first with `archive_note`.",
+                        current.meta.path
+                    ));
+                }
+            }
             let outcome = service.write(p, &args.brain, &args.path, args.content.into_bytes(), mode)?;
             Ok(written(&outcome, if existed { "updated" } else { "created" }))
         })
@@ -653,7 +733,75 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "Find the passages of a brain that best answer a query, among the notes you can read. Full-text search, combined with search by meaning (any wording, any language) on servers that have it: `mode` in the answer is `hybrid` then, `keyword` otherwise. Each result is one passage of a note: path, title, heading path, excerpt, day of last change. The answer stops at `max_tokens` and says so with `truncated`; read more with `read_note` and its `section`.",
+        description = "Archive a note that is outdated, or restore it (`archived: false`). Nothing is deleted: an archived note stays readable and editable, but `search` leaves it out unless asked. With `superseded_by`, readers are pointed to the note that replaces it. With `section` or `text`, only that passage of the note is archived or restored.",
+        annotations(
+            title = "Archive or restore",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn archive_note(
+        &self,
+        Parameters(args): Parameters<ArchiveNoteParams>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        self.run(&context, move |service, p| {
+            let given = |value: &Option<String>| {
+                value.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from)
+            };
+            let archived = args.archived.unwrap_or(true);
+            let by = given(&args.superseded_by);
+            let selector = match (given(&args.section), args.text.filter(|t| !t.trim().is_empty())) {
+                (Some(_), Some(_)) => return fail("error-invalid: pass `section` or `text`, not both"),
+                (Some(section), None) => Some(PassageSelector::Section(section)),
+                (None, Some(text)) => Some(PassageSelector::Text(text)),
+                (None, None) => None,
+            };
+            let (meta, what) = match (selector, by) {
+                (Some(_), Some(_)) => {
+                    return fail(
+                        "error-invalid: only a whole note can be superseded; leave `section` and `text` out",
+                    )
+                }
+                (Some(selector), None) if archived => {
+                    (service.archive_passage(p, &args.brain, &args.path, &selector, None)?, "passage")
+                }
+                (Some(selector), None) => {
+                    (service.restore_passage(p, &args.brain, &args.path, &selector, None)?, "passage")
+                }
+                (None, Some(_)) if !archived => return fail(
+                    "error-invalid: `superseded_by` goes with archiving; restoring a note removes the mark",
+                ),
+                (None, Some(by)) => {
+                    (service.set_superseded_by(p, &args.brain, &args.path, Some(&by))?, "note")
+                }
+                (None, None) => {
+                    let metas =
+                        service.set_archived(p, &args.brain, std::slice::from_ref(&args.path), archived)?;
+                    match metas.into_iter().next() {
+                        Some(meta) => (meta, "note"),
+                        None => return Err(Error::not_found("file").into()),
+                    }
+                }
+            };
+            let mut result =
+                json!({ "path": meta.path, "hash": meta.hash, "archived": archived, "scope": what });
+            if what == "note" {
+                let text = service.read(p, &args.brain, &meta.path)?.bytes;
+                let text = String::from_utf8_lossy(&text);
+                if let Some(by) = service.superseding_note(p, &args.brain, &meta.path, &text)? {
+                    result["superseded_by"] = json!(by);
+                }
+            }
+            Ok(result)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Find the passages of a brain that best answer a query, among the notes you can read. Full-text search, combined with search by meaning (any wording, any language) on servers that have it: `mode` in the answer is `hybrid` then, `keyword` otherwise. Each result is one passage of a note: path, title, heading path, excerpt, day of last change. Archived notes and passages are left out unless `include_archived` is set. The answer stops at `max_tokens` and says so with `truncated`; read more with `read_note` and its `section`.",
         annotations(title = "Search notes", read_only_hint = true, open_world_hint = false)
     )]
     async fn search(
@@ -669,6 +817,7 @@ impl MemexServer {
                 max_tokens: args.max_tokens.map_or(defaults.max_tokens, |n| n as usize),
                 neighbors: args.neighbors.map_or(defaults.neighbors, |n| n as usize),
                 now: defaults.now,
+                include_archived: args.include_archived.unwrap_or(false),
             };
             let found = service.retrieve(p, &args.brain, &args.query, &options)?;
             Ok(json!({
@@ -771,6 +920,12 @@ fn written(outcome: &WriteOutcome, stored_as: &str) -> Value {
         }
     }
     result
+}
+
+/// True for the path of a Markdown note.
+fn is_markdown(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
 /// A path as the service normalizes it, for echoing back to the caller.

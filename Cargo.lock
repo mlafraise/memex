@@ -3425,6 +3425,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "memex-archive"
+version = "0.1.0"
+
+[[package]]
 name = "memex-auth"
 version = "0.1.0"
 dependencies = [
@@ -3582,6 +3586,7 @@ name = "memex-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "memex-archive",
  "memex-core",
  "memex-embed",
  "memex-service",
@@ -3618,6 +3623,7 @@ dependencies = [
 name = "memex-search"
 version = "0.1.0"
 dependencies = [
+ "memex-archive",
  "memex-core",
  "memex-crypt",
  "serde",
@@ -3630,6 +3636,7 @@ name = "memex-service"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "memex-archive",
  "memex-core",
  "memex-crypt",
  "memex-embed",

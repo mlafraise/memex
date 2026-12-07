@@ -14,9 +14,9 @@ use memex_core::{Error, Result};
 use memex_crypt::directory::EncryptedDirectory;
 use memex_crypt::stream::StreamKey;
 use serde::Serialize;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::directory::{Directory, MmapDirectory};
-use tantivy::query::{BooleanQuery, BoostQuery, PhraseQuery, Query, RegexQuery, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, PhraseQuery, Query, RegexQuery, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
 };
@@ -33,7 +33,7 @@ const REBUILD_MARK: &str = "memex.rebuild";
 
 /// Name of the registered analyzer. Bump the suffix whenever the analysis
 /// chain or the schema changes: the schema mismatch triggers a rebuild.
-const TOKENIZER: &str = "memex_fold_v1";
+const TOKENIZER: &str = "memex_fold_v2";
 /// Indexed (and stored) body is capped to keep huge files from bloating the index.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Tokens longer than this are neither indexed nor searched.
@@ -76,6 +76,26 @@ pub struct Hit {
     pub score: f32,
 }
 
+/// Which notes and passages a search looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// What is in use: archived notes, notes replaced by another and
+    /// archived passages are left out.
+    #[default]
+    Live,
+    /// Everything, archived or not.
+    All,
+}
+
+/// Terms of the `scope` field. A note is one document holding both
+/// [`SCOPE_LIVE`] and [`SCOPE_ALL`]; an archived note is one document
+/// without [`SCOPE_LIVE`]; a note with archived passages is two documents,
+/// one of its visible text and one of the whole of it.
+const SCOPE_LIVE: &str = "live";
+const SCOPE_ALL: &str = "all";
+/// On the document of a note archived, or replaced, as a whole.
+const SCOPE_ARCHIVED: &str = "archived";
+
 #[derive(Clone, Copy)]
 struct Fields {
     path: Field,
@@ -83,6 +103,7 @@ struct Fields {
     title: Field,
     tags: Field,
     body: Field,
+    scope: Field,
 }
 
 impl Fields {
@@ -104,6 +125,7 @@ fn build_schema() -> (Schema, Fields) {
         title: builder.add_text_field("title", text.clone().set_stored()),
         tags: builder.add_text_field("tags", text.clone()),
         body: builder.add_text_field("body", text.set_stored()),
+        scope: builder.add_text_field("scope", STRING),
     };
     (builder.build(), fields)
 }
@@ -157,8 +179,8 @@ impl SearchIndex {
     /// Opens or creates the index in `dir`.
     ///
     /// If the on-disk index is unreadable or has an outdated schema, it is
-    /// wiped and recreated empty; the caller is expected to re-feed it
-    /// (check [`SearchIndex::is_empty`]).
+    /// wiped and recreated empty, and marked: the caller is expected to
+    /// re-feed it (see [`needs_rebuild`]).
     pub fn open(dir: &Path) -> Result<SearchIndex> {
         std::fs::create_dir_all(dir).map_err(internal)?;
         match Self::try_open(dir) {
@@ -166,6 +188,8 @@ impl SearchIndex {
             Err(OpenError::Fatal(err)) => Err(err),
             Err(OpenError::Rebuild(_)) => {
                 wipe_dir(dir)?;
+                // Empty until the caller has fed it again (see `needs_rebuild`).
+                std::fs::write(dir.join(REBUILD_MARK), b"").map_err(internal)?;
                 Self::try_open(dir).map_err(|err| match err {
                     OpenError::Rebuild(e) | OpenError::Fatal(e) => e,
                 })
@@ -267,7 +291,8 @@ impl SearchIndex {
         released.is_some()
     }
 
-    /// Number of indexed documents.
+    /// Number of indexed documents. A note with archived passages counts
+    /// for two.
     pub fn len(&self) -> usize {
         usize::try_from(self.reader.searcher().num_docs()).unwrap_or(usize::MAX)
     }
@@ -312,10 +337,25 @@ impl SearchIndex {
     /// `allow` is a permission filter on the path: hits for which it returns
     /// false are dropped without reducing the number of results (the index is
     /// paged through until `limit` allowed hits are found or it is exhausted).
+    ///
+    /// Archived notes and passages are left out: see [`SearchIndex::search_in`].
     pub fn search(&self, query: &str, limit: usize, allow: &dyn Fn(&str) -> bool) -> Result<Vec<Hit>> {
+        self.search_in(Scope::Live, query, limit, allow)
+    }
+
+    /// [`SearchIndex::search`] in the given scope. With [`Scope::Live`] a
+    /// note matches by its visible text only, and the excerpt is cut from
+    /// it; with [`Scope::All`] archived notes and passages match too.
+    pub fn search_in(
+        &self,
+        scope: Scope,
+        query: &str,
+        limit: usize,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<Hit>> {
         let clauses = parse_query(query);
         let matcher = Matcher::new(&clauses);
-        self.collect(&clauses, limit, allow, |path, score, doc| Hit {
+        self.collect(scope, &clauses, limit, allow, |path, score, doc| Hit {
             path: path.to_string(),
             title: self.stored(doc, self.fields.title).to_string(),
             snippet: make_snippet(self.stored(doc, self.fields.body), &matcher),
@@ -331,7 +371,18 @@ impl SearchIndex {
         limit: usize,
         allow: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<RankedHit>> {
-        self.collect(&parse_query(query), limit, allow, |path, score, doc| RankedHit {
+        self.search_ranked_in(Scope::Live, query, limit, allow)
+    }
+
+    /// [`SearchIndex::search_ranked`] in the given scope.
+    pub fn search_ranked_in(
+        &self,
+        scope: Scope,
+        query: &str,
+        limit: usize,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<RankedHit>> {
+        self.collect(scope, &parse_query(query), limit, allow, |path, score, doc| RankedHit {
             path: path.to_string(),
             title: self.stored(doc, self.fields.title).to_string(),
             score,
@@ -348,6 +399,20 @@ impl SearchIndex {
         Ok(Some(self.stored(&doc, self.fields.title).to_string()))
     }
 
+    /// Paths of the notes archived, or replaced by another, as a whole.
+    pub fn archived_paths(&self) -> Result<Vec<String>> {
+        let searcher = self.reader.searcher();
+        let term = Term::from_field_text(self.fields.scope, SCOPE_ARCHIVED);
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        let found = searcher.search(&query, &DocSetCollector).map_err(internal)?;
+        let mut paths = Vec::with_capacity(found.len());
+        for address in found {
+            let doc: TantivyDocument = searcher.doc(address).map_err(internal)?;
+            paths.push(self.stored(&doc, self.fields.path).to_string());
+        }
+        Ok(paths)
+    }
+
     fn stored<'a>(&self, doc: &'a TantivyDocument, field: Field) -> &'a str {
         doc.get_first(field).and_then(|v| v.as_str()).unwrap_or_default()
     }
@@ -356,6 +421,7 @@ impl SearchIndex {
     /// allowed documents were turned into results.
     fn collect<T>(
         &self,
+        scope: Scope,
         clauses: &[Clause],
         limit: usize,
         allow: &dyn Fn(&str) -> bool,
@@ -364,7 +430,7 @@ impl SearchIndex {
         if limit == 0 || clauses.is_empty() {
             return Ok(Vec::new());
         }
-        let tantivy_query = self.build_query(clauses);
+        let tantivy_query = self.build_query(scope, clauses);
         let searcher = self.reader.searcher();
 
         let mut hits = Vec::new();
@@ -418,20 +484,53 @@ impl SearchIndex {
 
     fn put(&self, writer: &IndexWriter, path: &str, content: &str) -> tantivy::Result<()> {
         let f = &self.fields;
-        let body = truncate_at_char_boundary(content, MAX_BODY_BYTES);
-        let mut doc = TantivyDocument::default();
-        doc.add_text(f.path, path);
-        doc.add_text(f.path_text, path);
-        doc.add_text(f.title, links::title_of(path, body));
-        doc.add_text(f.tags, links::extract_tags(body).join(" "));
-        doc.add_text(f.body, body);
+        let document = |body: &str, scopes: &[&str]| {
+            // Cut after the archived state was read, so that a marker
+            // beyond the cap still closes its passage.
+            let body = truncate_at_char_boundary(body, MAX_BODY_BYTES);
+            let mut doc = TantivyDocument::default();
+            doc.add_text(f.path, path);
+            doc.add_text(f.path_text, path);
+            doc.add_text(f.title, links::title_of(path, body));
+            doc.add_text(f.tags, links::extract_tags(body).join(" "));
+            doc.add_text(f.body, body);
+            for scope in scopes {
+                doc.add_text(f.scope, scope);
+            }
+            doc
+        };
         writer.delete_term(Term::from_field_text(f.path, path));
-        writer.add_document(doc).map(|_| ())
+        // The archived state is a matter of Markdown notes only.
+        let lower = path.to_ascii_lowercase();
+        if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
+            return writer.add_document(document(content, &[SCOPE_LIVE, SCOPE_ALL])).map(|_| ());
+        }
+        let body = content;
+        if memex_archive::note_state(body).shelved() {
+            return writer.add_document(document(body, &[SCOPE_ALL, SCOPE_ARCHIVED])).map(|_| ());
+        }
+        match memex_archive::visible(body) {
+            std::borrow::Cow::Borrowed(_) => {
+                writer.add_document(document(body, &[SCOPE_LIVE, SCOPE_ALL])).map(|_| ())
+            }
+            std::borrow::Cow::Owned(visible) => {
+                writer.add_document(document(&visible, &[SCOPE_LIVE]))?;
+                writer.add_document(document(body, &[SCOPE_ALL])).map(|_| ())
+            }
+        }
     }
 
-    fn build_query(&self, clauses: &[Clause]) -> Box<dyn Query> {
-        let per_clause = clauses.iter().map(|clause| self.clause_query(clause)).collect();
-        Box::new(BooleanQuery::intersection(per_clause))
+    fn build_query(&self, scope: Scope, clauses: &[Clause]) -> Box<dyn Query> {
+        let mut all: Vec<Box<dyn Query>> = clauses.iter().map(|clause| self.clause_query(clause)).collect();
+        let scope = match scope {
+            Scope::Live => SCOPE_LIVE,
+            Scope::All => SCOPE_ALL,
+        };
+        let in_scope =
+            TermQuery::new(Term::from_field_text(self.fields.scope, scope), IndexRecordOption::Basic);
+        // A filter: it must not weigh in the score.
+        all.push(Box::new(ConstScoreQuery::new(Box::new(in_scope), 0.0)));
+        Box::new(BooleanQuery::intersection(all))
     }
 
     /// One clause must match in at least one searchable field.
@@ -465,14 +564,15 @@ impl SearchIndex {
     }
 }
 
-/// Removes every entry of `dir` (but not `dir` itself).
-/// True when the encrypted index in `dir` was created empty and has not
-/// been fed since: it must be rebuilt from the notes before it is trusted.
+/// True when the index in `dir` was created empty in place of one that
+/// could not be used (damaged, an older schema, or for an encrypted brain
+/// no index at all) and has not been fed since: it must be rebuilt from
+/// the notes before it is trusted.
 pub fn needs_rebuild(dir: &Path) -> bool {
     dir.join(REBUILD_MARK).exists()
 }
 
-/// Records that the encrypted index in `dir` holds every note again.
+/// Records that the index in `dir` holds every note again.
 pub fn mark_rebuilt(dir: &Path) -> Result<()> {
     match std::fs::remove_file(dir.join(REBUILD_MARK)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(internal(e)),
@@ -487,6 +587,7 @@ pub fn request_rebuild(dir: &Path) -> Result<()> {
     std::fs::write(dir.join(REBUILD_MARK), b"").map_err(internal)
 }
 
+/// Removes every entry of `dir` (but not `dir` itself).
 fn wipe_dir(dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(dir).map_err(internal)? {
         let path = entry.map_err(internal)?.path();

@@ -197,6 +197,69 @@ fn image(ctx: &RenderCtx, wiki: bool, dest: &str, alt: &str) -> String {
 
 /// Renders the body of a note (without its front matter) to safe HTML.
 pub fn render(body: &str, ctx: &RenderCtx) -> String {
+    render_with(body, ctx, &ArchivedLabels::default())
+}
+
+/// Wording of the bar above an archived passage.
+pub struct ArchivedLabels<'a> {
+    pub title: &'a str,
+    pub restore: &'a str,
+}
+
+impl Default for ArchivedLabels<'_> {
+    fn default() -> Self {
+        ArchivedLabels { title: "Archived passage", restore: "Restore" }
+    }
+}
+
+/// Opening of the block an archived passage is shown in. The button
+/// carries the byte offset of the passage in the note (`data-restore`).
+fn archived_open(ctx: &RenderCtx, labels: &ArchivedLabels, offset: usize) -> String {
+    let mut out = String::from("<div class=\"archived-passage\"><div class=\"archived-bar\"><span>");
+    html_escape(&mut out, labels.title);
+    out.push_str("</span>");
+    if ctx.editable {
+        out.push_str(&format!("<button type=\"button\" class=\"btn small\" data-restore=\"{offset}\">"));
+        html_escape(&mut out, labels.restore);
+        out.push_str("</button>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn html_escape(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// [`render`], with the wording of archived passages. A passage between
+/// its two marker lines is shown in a block of its own, muted by the style
+/// sheet; markers that pair with nothing are shown as the text they are.
+pub fn render_with(body: &str, ctx: &RenderCtx, labels: &ArchivedLabels) -> String {
+    // Line of each marker of an archived passage, and what it does.
+    let passages = memex_archive::passages(body);
+    let marker_at = |offset: usize| {
+        let line = memex_archive::line_of(body, offset);
+        passages.iter().find_map(|p| {
+            if p.start_line == line {
+                Some((true, p.outer.start))
+            } else if p.end_line == line {
+                Some((false, p.outer.start))
+            } else {
+                None
+            }
+        })
+    };
+    // Passages whose block is open, and whether a marker is being skipped.
+    let mut open_passages: Vec<usize> = Vec::new();
+    let mut in_marker = false;
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -225,6 +288,30 @@ pub fn render(body: &str, ctx: &RenderCtx) -> String {
                 _ => {}
             }
             continue;
+        }
+        if in_marker {
+            in_marker = !matches!(event, Event::End(TagEnd::HtmlBlock));
+            continue;
+        }
+        if let (Event::Start(Tag::HtmlBlock), false) = (&event, passages.is_empty()) {
+            // A marker is a block of one line; anything else on that line
+            // would not have made it a marker.
+            let one_line = !body[range.clone()].trim_end().contains('\n');
+            match marker_at(range.start).filter(|_| one_line) {
+                Some((true, at)) => {
+                    open_passages.push(at);
+                    events.push(Event::Html(CowStr::from(archived_open(ctx, labels, ctx.offset + at))));
+                    in_marker = true;
+                    continue;
+                }
+                Some((false, at)) if open_passages.last() == Some(&at) => {
+                    open_passages.pop();
+                    events.push(Event::Html(CowStr::from("</div>")));
+                    in_marker = true;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if let Some((_, text)) = heading.as_mut() {
             match &event {
@@ -280,6 +367,12 @@ pub fn render(body: &str, ctx: &RenderCtx) -> String {
             }
             other => events.push(other),
         }
+    }
+
+    // An end marker the parser did not see as a block of its own (inside
+    // an indented code block, say): the block ends with the note.
+    for _ in open_passages {
+        events.push(Event::Html(CowStr::from("</div>")));
     }
 
     let mut out = String::with_capacity(body.len() * 3 / 2);
@@ -370,8 +463,10 @@ pub fn excerpt(body: &str, max_chars: usize) -> String {
     let mut in_heading = false;
     let mut in_code = false;
     let body = leading_title(body).map_or(body, |(_, skip)| &body[skip..]);
+    // A preview shows what is current.
+    let body = memex_archive::visible(body);
     for event in Parser::new_ext(
-        body,
+        &body,
         Options::ENABLE_WIKILINKS | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH,
     ) {
         match event {
@@ -653,5 +748,53 @@ mod tests {
         assert_eq!(excerpt("abcdefghij klm", 5), "abcde…");
         assert_eq!(excerpt("<script>x</script>", 50), "");
         assert_eq!(excerpt("", 50), "");
+    }
+
+    #[test]
+    fn archived_passages_are_shown_in_a_block_of_their_own() {
+        let body = "Now.\n\n<!-- memex:archived -->\n## Before\n\n- [ ] old task\n<!-- /memex:archived -->\n\nLater.\n";
+        let html = render_at(body, 10);
+        let open = "<div class=\"archived-passage\"><div class=\"archived-bar\"><span>Archived passage</span><button type=\"button\" class=\"btn small\" data-restore=\"16\">Restore</button></div>";
+        assert!(html.contains(open), "{html}");
+        assert!(!html.contains("memex:archived"), "{html}");
+        let (before, rest) = html.split_once(open).unwrap();
+        let (inside, after) = rest.split_once("</div>\n<p>Later.</p>").unwrap_or_else(|| panic!("{html}"));
+        assert!(before.contains("<p>Now.</p>") && after.trim().is_empty(), "{html}");
+        assert!(inside.contains("Before</h2>") && inside.contains("old task"), "{html}");
+        // The text of the note is all there, and tasks keep their place in it.
+        let task = body.find("[ ]").unwrap() + 10;
+        assert!(inside.contains(&format!("data-off=\"{task}\"")), "{html}");
+
+        // Read-only: no button.
+        let r = resolver();
+        let ctx = RenderCtx { brain: "b", note_path: "a.md", resolver: &r, offset: 0, editable: false };
+        let html = render(body, &ctx);
+        assert!(html.contains("archived-passage") && !html.contains("data-restore"), "{html}");
+        // The wording is the caller's, escaped.
+        let labels = ArchivedLabels { title: "Passage <archivé>", restore: "Rétablir" };
+        let html = render_with(body, &ctx, &labels);
+        assert!(html.contains("<span>Passage &lt;archivé&gt;</span>"), "{html}");
+    }
+
+    #[test]
+    fn stray_markers_hide_nothing() {
+        // No end: the marker is text like any other raw HTML, and everything is shown.
+        let html = render_at("Now.\n\n<!-- memex:archived -->\nBefore.\n", 0);
+        assert!(!html.contains("archived-passage"), "{html}");
+        assert!(html.contains("&lt;!-- memex:archived --&gt;") && html.contains("Before."), "{html}");
+        // In a code block the markers are code.
+        let html = render_at("```\n<!-- memex:archived -->\nx\n<!-- /memex:archived -->\n```\n", 0);
+        assert!(!html.contains("archived-passage") && html.contains("&lt;!-- memex:archived"), "{html}");
+        // Markers next to text, without blank lines, still make one block that is closed.
+        let html = render_at("a\n<!-- memex:archived -->\nb\n<!-- /memex:archived -->\nc\n", 0);
+        assert_eq!(html.matches("<div class=\"archived-passage\">").count(), 1, "{html}");
+        assert_eq!(html.matches("</div>").count(), 2, "{html}");
+        assert!(html.contains("<p>b</p>") || html.contains("<p>b\n</p>"), "{html}");
+    }
+
+    #[test]
+    fn previews_leave_archived_passages_out() {
+        let body = "# T\n\nNow.\n\n<!-- memex:archived -->\nBefore.\n<!-- /memex:archived -->\n";
+        assert_eq!(excerpt(body, 50), "Now.");
     }
 }

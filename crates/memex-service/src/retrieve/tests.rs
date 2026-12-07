@@ -82,7 +82,13 @@ fn delegate(p: &Principal, brain: &Brain, path: &str) -> Principal {
 }
 
 fn options() -> RetrieveOptions {
-    RetrieveOptions { limit: 10, max_tokens: DEFAULT_MAX_TOKENS, neighbors: 0, now: NOW }
+    RetrieveOptions {
+        limit: 10,
+        max_tokens: DEFAULT_MAX_TOKENS,
+        neighbors: 0,
+        now: NOW,
+        include_archived: false,
+    }
 }
 
 fn retrieve(e: &Env, p: &Principal, query: &str, options: RetrieveOptions) -> Retrieval {
@@ -141,16 +147,132 @@ fn recency_factor_is_bounded_and_halves_every_thirty_days() {
 #[test]
 fn recency_only_reorders_near_ties() {
     let old = NOW - 1000 * DAY;
+    // Every note here was read today, so that recency alone is at work.
+    let rerank = |ranked: Vec<(&'static str, f32, i64)>| -> Vec<&'static str> {
+        rerank_by_use(ranked.into_iter().map(|(item, score, at)| (item, score, at, NOW)).collect(), NOW)
+    };
     // Within 10 %: the fresh note passes the old one.
-    assert_eq!(rerank_by_recency(vec![("old", 1.0, old), ("fresh", 0.95, NOW)], NOW), ["fresh", "old"]);
+    assert_eq!(rerank(vec![("old", 1.0, old), ("fresh", 0.95, NOW)]), ["fresh", "old"]);
     // Beyond 10 %: age never matters.
-    assert_eq!(rerank_by_recency(vec![("old", 1.0, old), ("fresh", 0.90, NOW)], NOW), ["old", "fresh"]);
+    assert_eq!(rerank(vec![("old", 1.0, old), ("fresh", 0.90, NOW)]), ["old", "fresh"]);
     let mut ranked = vec![("exact", 12.0, old)];
     ranked.extend((0..20).map(|_| ("passing", 10.5, NOW)));
-    assert_eq!(rerank_by_recency(ranked, NOW)[0], "exact");
+    assert_eq!(rerank(ranked)[0], "exact");
     // Equal scores and ages keep their order; the input order is otherwise irrelevant.
-    assert_eq!(rerank_by_recency(vec![("a", 1.0, old), ("b", 1.0, old)], NOW), ["a", "b"]);
-    assert_eq!(rerank_by_recency(vec![("low", 1.0, NOW), ("high", 2.0, old)], NOW), ["high", "low"]);
+    assert_eq!(rerank(vec![("a", 1.0, old), ("b", 1.0, old)]), ["a", "b"]);
+    assert_eq!(rerank(vec![("low", 1.0, NOW), ("high", 2.0, old)]), ["high", "low"]);
+}
+
+#[test]
+fn disuse_factor_is_bounded_and_spares_what_was_used_lately() {
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+    assert_eq!(disuse_factor(NOW, NOW), 1.0);
+    assert_eq!(disuse_factor(NOW, NOW - 90 * DAY), 1.0);
+    assert!(close(disuse_factor(NOW, NOW - 270 * DAY), 0.95));
+    assert!(close(disuse_factor(NOW, NOW - 450 * DAY), 0.925));
+    assert!(close(disuse_factor(NOW, NOW - 100_000 * DAY), 0.90));
+    assert_eq!(disuse_factor(NOW, NOW + 999 * DAY), 1.0);
+    assert!(close(disuse_factor(NOW, i64::MIN), 0.90));
+    let factors: Vec<f32> = (0..5000).map(|days| disuse_factor(NOW, NOW - days * DAY)).collect();
+    assert!(factors.iter().all(|f| (1.0 - DISUSE_WEIGHT..=1.0).contains(f)));
+    assert!(factors.windows(2).all(|w| w[0] >= w[1]));
+    // Both factors together stay within 0.90 and 1.10, whatever the dates.
+    for (updated, used) in [(0, 0), (0, 5000), (5000, 0), (30, 400), (400, 30), (5000, 5000)] {
+        let factor = use_factor(NOW, NOW - updated * DAY, NOW - used * DAY);
+        assert!((1.0 - DISUSE_WEIGHT..=1.0 + RECENCY_WEIGHT).contains(&factor), "{updated} {used}");
+    }
+    // A read never counts for less than the modification it follows.
+    assert_eq!(use_factor(NOW, NOW - 10 * DAY, NOW - 800 * DAY), use_factor(NOW, NOW - 10 * DAY, NOW));
+}
+
+#[test]
+fn disuse_only_reorders_within_its_bound_and_drops_nothing() {
+    let old = NOW - 1000 * DAY;
+    // Forgotten for years against written today: the widest gap there is,
+    // 0.90 against 1.10. Within 22 % the fresh note passes; beyond, never.
+    assert_eq!(
+        rerank_by_use(vec![("forgotten", 1.0, old, old), ("fresh", 0.83, NOW, NOW)], NOW),
+        ["fresh", "forgotten"]
+    );
+    assert_eq!(
+        rerank_by_use(vec![("forgotten", 1.0, old, old), ("fresh", 0.81, NOW, NOW)], NOW),
+        ["forgotten", "fresh"]
+    );
+    // Two old notes: the one that is still read comes first, within 10 %.
+    assert_eq!(
+        rerank_by_use(vec![("unread", 1.0, old, old), ("read", 0.95, old, NOW)], NOW),
+        ["read", "unread"]
+    );
+    assert_eq!(
+        rerank_by_use(vec![("unread", 1.0, old, old), ("read", 0.89, old, NOW)], NOW),
+        ["unread", "read"]
+    );
+    // Whatever the ages, every note is still there.
+    let ranked: Vec<(usize, f32, i64, i64)> = (0..200)
+        .map(|i| (i, 1.0 + (i % 7) as f32, NOW - (i as i64 * 37) * DAY, NOW - (i as i64 * 11) * DAY))
+        .collect();
+    let mut out = rerank_by_use(ranked, NOW);
+    out.sort_unstable();
+    assert_eq!(out, (0..200).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_note_that_is_still_read_ranks_above_one_that_is_not() {
+    let e = env();
+    let text = "# Meeting\n\nWe discussed the zebra enclosure.\n";
+    put(&e, "first.md", text, 600);
+    put(&e, "second.md", text, 600);
+    // Equal in every respect: the order is the one of the index.
+    let before = retrieve(&e, &e.admin, "zebra enclosure", options());
+    let (ahead, behind) = (before.results[0].path.clone(), before.results[1].path.clone());
+    // Reading is enough; by a person here, by an AI client below.
+    e.svc.read(&e.admin, &e.brain.id, &behind).unwrap();
+    let after = retrieve(&e, &e.admin, "zebra enclosure", options());
+    assert_eq!(paths(&after), [behind.as_str(), ahead.as_str()]);
+    // Nothing was hidden, and the only match of a query is still found
+    // however long it was left alone.
+    put(&e, "c-alone.md", "# Okapi\n\nThe okapi file.\n", 5000);
+    assert_eq!(paths(&retrieve(&e, &e.admin, "okapi", options())), ["c-alone.md"]);
+    let ai = delegate(&e.admin, &e.brain, "");
+    e.svc.read(&ai, &e.brain.id, &ahead).unwrap();
+    e.svc.flush_reads().unwrap();
+    let reads = e.svc.store.reads(&e.brain.id).unwrap();
+    assert_eq!((reads[&ahead].1, reads[&behind].1), (1, 1));
+    assert!(!reads.contains_key("c-alone.md"));
+}
+
+#[test]
+fn archived_notes_and_passages_are_retrieved_only_when_asked_for() {
+    let e = env();
+    put(&e, "current.md", "# Plan\n\nThe okapi plan of this year.\n", 1);
+    put(&e, "former.md", "---\narchived: true\n---\n# Former plan\n\nThe okapi plan of last year.\n", 1);
+    let mixed = format!(
+        "# Notes\n\nThe okapi budget is 900.\n\n{}\nThe okapi budget was 400 quagga.\n{}\n",
+        memex_archive::START_MARKER,
+        memex_archive::END_MARKER
+    );
+    put(&e, "mixed.md", &mixed, 1);
+    let everything = RetrieveOptions { include_archived: true, ..options() };
+    for hybrid in [false, true] {
+        if hybrid {
+            enable_semantic(&e);
+        }
+        let found = retrieve(&e, &e.admin, "okapi", options());
+        let mut listed = paths(&found);
+        listed.sort_unstable();
+        assert_eq!(listed, ["current.md", "mixed.md"], "hybrid: {hybrid}");
+        assert!(found.results.iter().all(|r| !r.excerpt.contains("quagga")), "hybrid: {hybrid}");
+        // A word that only an archived passage holds finds nothing.
+        if !hybrid {
+            assert!(retrieve(&e, &e.admin, "quagga", options()).results.is_empty());
+        }
+        let found = retrieve(&e, &e.admin, "okapi", everything);
+        let mut listed = paths(&found);
+        listed.sort_unstable();
+        assert_eq!(listed, ["current.md", "former.md", "mixed.md"], "hybrid: {hybrid}");
+        let found = retrieve(&e, &e.admin, "quagga", everything);
+        assert!(found.results.iter().any(|r| r.path == "mixed.md" && r.excerpt.contains("quagga")));
+    }
 }
 
 #[test]

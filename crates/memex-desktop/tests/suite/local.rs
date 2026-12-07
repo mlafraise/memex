@@ -114,6 +114,73 @@ async fn local_mode_works_without_a_server() {
     device.stop().await;
 }
 
+/// Soft forgetting is the same on a device without a server: archiving a
+/// note or a passage, "superseded by" and the notes to sort are answered
+/// here, and the state is in the file on the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_archives_like_a_server() {
+    let device = local_device().await;
+    new_brain(&device, "Notes").await;
+    assert_eq!(device.api_put("notes", "old.md", "# Old\n\nquokka\n").await, StatusCode::OK);
+    assert_eq!(
+        device.api_put("notes", "new.md", "# New\n\nquokka\n\n## Past\n\nwombat\n").await,
+        StatusCode::OK
+    );
+    let hits = |found: &Value| -> Vec<String> {
+        let mut paths: Vec<String> = found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect();
+        paths.sort();
+        paths
+    };
+
+    let (status, body) =
+        device.post("/brains/notes/archive", json!({"paths": ["old.md"], "archived": true})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        device.read("notes", "old.md").as_deref(),
+        Some("---\narchived: true\n---\n# Old\n\nquokka\n")
+    );
+    let (_, found) = device.get("/brains/notes/search?q=quokka").await;
+    assert_eq!(hits(&found), ["new.md"]);
+    let (_, found) = device.get("/brains/notes/search?q=quokka&include_archived=true").await;
+    assert_eq!(hits(&found), ["new.md", "old.md"]);
+    let (_, tree) = device.get("/brains/notes/tree").await;
+    let old = tree["entries"].as_array().unwrap().iter().find(|e| e["path"] == "old.md").unwrap();
+    assert_eq!(old["archived"], true, "{tree}");
+    let (status, body) =
+        device.post("/brains/notes/archive", json!({"paths": ["old.md"], "archived": false})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(device.read("notes", "old.md").as_deref(), Some("# Old\n\nquokka\n"));
+
+    let (status, body) =
+        device.post("/brains/notes/supersede", json!({"path": "old.md", "by": "new.md"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(device.read("notes", "old.md").unwrap().contains("superseded_by: \"[[new]]\""));
+    let (_, found) = device.get("/brains/notes/search?q=quokka").await;
+    assert_eq!(hits(&found), ["new.md"]);
+
+    let (status, body) = device
+        .post("/brains/notes/archive/passage", json!({"path": "new.md", "archived": true, "section": "Past"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(device.read("notes", "new.md").unwrap().contains("<!-- memex:archived -->\n## Past"));
+    let (_, found) = device.get("/brains/notes/search?q=wombat").await;
+    assert_eq!(hits(&found), [] as [&str; 0]);
+    let (status, body) = device
+        .post("/brains/notes/archive/passage", json!({"path": "new.md", "archived": false, "all": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(device.read("notes", "new.md").as_deref(), Some("# New\n\nquokka\n\n## Past\n\nwombat\n"));
+
+    let (status, sort) = device.get("/brains/notes/to-sort").await;
+    assert_eq!(status, StatusCode::OK, "{sort}");
+    assert_eq!((&sort["notes"], &sort["reads_recorded"]), (&json!([]), &json!(true)));
+}
+
 /// What only a server does is refused with a reason, never relayed and
 /// never half-done; and nothing removes the only copy in one request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

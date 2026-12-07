@@ -3,7 +3,8 @@
 //!
 //! The ranking is the one of [`Service::search_with`] (full-text, fused with
 //! the vectors when semantic search is available) with a mild preference
-//! for recently modified notes. What differs is the answer: one passage per
+//! for recently modified notes and a mild demotion of notes nobody modified
+//! or read for a long time. What differs is the answer: one passage per
 //! note with its heading path instead of an HTML snippet, and no more of
 //! them than fit in the budget of the caller.
 
@@ -14,7 +15,7 @@ use memex_core::{Brain, NotePath, Principal, Result};
 use memex_embed::fusion::{reciprocal_rank_fusion, RRF_K};
 use memex_embed::{chunk_markdown, Chunk, ChunkOptions, NoteContext};
 use memex_search::links::{self, Resolver};
-use memex_search::{QueryTerms, TermScan};
+use memex_search::{QueryTerms, Scope, TermScan};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -32,6 +33,14 @@ pub const MAX_RESULTS: usize = 50;
 pub const RECENCY_WEIGHT: f32 = 0.10;
 /// Age at which the gain has halved.
 pub const RECENCY_HALF_LIFE_DAYS: f32 = 30.0;
+/// How much a note that was neither modified nor read for a very long time
+/// loses: its score is multiplied by `1 - DISUSE_WEIGHT` at most.
+pub const DISUSE_WEIGHT: f32 = 0.10;
+/// A note used within this many days loses nothing.
+pub const DISUSE_GRACE_DAYS: f32 = 90.0;
+/// Days of disuse, past the grace period, after which half of
+/// [`DISUSE_WEIGHT`] is lost.
+pub const DISUSE_HALF_LIFE_DAYS: f32 = 180.0;
 /// Linked notes are listed for this many results, from the top.
 pub const NEIGHBOR_RESULTS: usize = 3;
 /// Most linked notes listed per result.
@@ -95,12 +104,39 @@ pub fn recency_factor(now: i64, updated_at: i64) -> f32 {
     1.0 + RECENCY_WEIGHT * 0.5f32.powf(age_days / RECENCY_HALF_LIFE_DAYS)
 }
 
-/// Reorders `ranked` (`(item, score, updated_at)`, any order) by score
-/// times [`recency_factor`], best first. Equal products keep their order.
-fn rerank_by_recency<T>(ranked: Vec<(T, f32, i64)>, now: i64) -> Vec<T> {
+/// Factor applied to the relevance score of a note last used at `used_at`
+/// (modified or read, whichever is later), as seen at `now`:
+/// `1 - DISUSE_WEIGHT * (1 - 0.5^(d / DISUSE_HALF_LIFE_DAYS))` where `d` is
+/// the number of days of disuse beyond [`DISUSE_GRACE_DAYS`].
+///
+/// It is 1 for a note used in the last 90 days, 0.95 after 270 days, 0.925
+/// after 450, and never goes below `1 - DISUSE_WEIGHT` (0.90). A note is
+/// never removed from the results by it, only moved behind notes that match
+/// about as well and are in use.
+pub fn disuse_factor(now: i64, used_at: i64) -> f32 {
+    let idle_days = now.saturating_sub(used_at).max(0) as f32 / 86_400.0 - DISUSE_GRACE_DAYS;
+    1.0 - DISUSE_WEIGHT * (1.0 - 0.5f32.powf(idle_days.max(0.0) / DISUSE_HALF_LIFE_DAYS))
+}
+
+/// The two factors together: what the score of a note last modified at
+/// `updated_at` and last used at `used_at` is multiplied by.
+///
+/// It lies in `[1 - DISUSE_WEIGHT, 1 + RECENCY_WEIGHT]`, that is 0.90 to
+/// 1.10: between a note written today and one forgotten for years, age
+/// decides only when their scores are within 22 % of each other
+/// (1.10 / 0.90). A note that matches clearly better stays ahead whatever
+/// the ages.
+pub fn use_factor(now: i64, updated_at: i64, used_at: i64) -> f32 {
+    recency_factor(now, updated_at) * disuse_factor(now, used_at.max(updated_at))
+}
+
+/// Reorders `ranked` (`(item, score, updated_at, used_at)`, any order) by
+/// score times [`use_factor`], best first. Equal products keep their order.
+/// Nothing is dropped.
+fn rerank_by_use<T>(ranked: Vec<(T, f32, i64, i64)>, now: i64) -> Vec<T> {
     let mut boosted: Vec<(T, f32)> = ranked
         .into_iter()
-        .map(|(item, score, updated_at)| (item, score * recency_factor(now, updated_at)))
+        .map(|(item, score, updated_at, used_at)| (item, score * use_factor(now, updated_at, used_at)))
         .collect();
     boosted.sort_by(|a, b| b.1.total_cmp(&a.1));
     boosted.into_iter().map(|(item, _)| item).collect()
@@ -118,11 +154,20 @@ pub struct RetrieveOptions {
     pub neighbors: usize,
     /// The current time (UNIX seconds), from which ages are counted.
     pub now: i64,
+    /// Also look in archived notes, notes replaced by another, and
+    /// archived passages.
+    pub include_archived: bool,
 }
 
 impl Default for RetrieveOptions {
     fn default() -> Self {
-        RetrieveOptions { limit: 10, max_tokens: DEFAULT_MAX_TOKENS, neighbors: 0, now: memex_core::now() }
+        RetrieveOptions {
+            limit: 10,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            neighbors: 0,
+            now: memex_core::now(),
+            include_archived: false,
+        }
     }
 }
 
@@ -154,6 +199,10 @@ pub struct Passage {
     /// Notes this one links to, then notes linking to it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Neighbor>,
+    /// True for an archived or replaced note, which only a search that
+    /// includes archived notes returns.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 /// Answer of [`Service::retrieve`].
@@ -200,6 +249,11 @@ impl LinkCache {
     /// To hold while files or links of any brain are being changed.
     pub(crate) fn changing(&self) -> LinksChanging<'_> {
         LinksChanging(self)
+    }
+
+    /// Moves with every write of this process to files or links.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn forget(&self, brain_id: &str) {
@@ -285,7 +339,9 @@ impl Service {
     ///
     /// Notes are ranked by the full-text index and, when semantic search is
     /// available, by the vectors; each ranking is adjusted by
-    /// [`recency_factor`] and the two are merged by reciprocal rank fusion.
+    /// [`use_factor`] and the two are merged by reciprocal rank fusion.
+    /// Archived notes and passages take no part unless
+    /// `options.include_archived` is set.
     /// The answer says which mode ran. Results are added best first until
     /// `limit` is reached or the next one does not fit in `max_tokens`; an
     /// excerpt that only fits in part is cut.
@@ -322,7 +378,11 @@ impl Service {
             if retrieval.results.len() >= limit {
                 break;
             }
-            let Some(mut passage) = self.passage_of(&brain, &access, candidate, &terms) else { continue };
+            let Some(mut passage) =
+                self.passage_of(&brain, &access, candidate, &terms, options.include_archived)
+            else {
+                continue;
+            };
             passage.matched = (mode == SearchMode::Hybrid).then_some(candidate.matched);
             if retrieval.results.len() < NEIGHBOR_RESULTS {
                 passage.links = neighbors.get(&candidate.path).cloned().unwrap_or_default();
@@ -356,21 +416,32 @@ impl Service {
         // More candidates than results: recency and fusion both reorder,
         // and a note that disappeared meanwhile must not cost a result.
         let depth = (limit * 3).clamp(30, 150);
-        let keyword = self.index(brain)?.search_ranked(query, depth, &|path| access.can_read(path))?;
+        let scope = if options.include_archived { Scope::All } else { Scope::Live };
+        let keyword =
+            self.index(brain)?.search_ranked_in(scope, query, depth, &|path| access.can_read(path))?;
         let semantic = match embedder {
-            Some(embedder) => self.semantic_ranked(brain, access, embedder, query, depth)?,
+            Some(embedder) => {
+                let allow = self.searchable(brain, access, options.include_archived)?;
+                self.semantic_ranked(brain, &allow, embedder, query, depth)?
+            }
             None => Vec::new(),
         };
         let paths: Vec<&str> =
             keyword.iter().map(|h| h.path.as_str()).chain(semantic.iter().map(|h| h.0.as_str())).collect();
         // Notes gone since they were indexed have no date and are dropped.
         let times = self.store.file_times(&brain.id, &paths)?;
-        let dated = |path: &str, score: f32| times.get(path).map(|at| (path.to_string(), score, *at));
+        // A note was last used when it was last modified or, if later and
+        // known, last read.
+        let reads = self.reads_of(brain, Some(&paths))?;
+        let dated = |path: &str, score: f32| {
+            let updated_at = *times.get(path)?;
+            let used_at = reads.get(path).map_or(updated_at, |(read_at, _)| updated_at.max(*read_at));
+            Some((path.to_string(), score, updated_at, used_at))
+        };
         let keyword =
-            rerank_by_recency(keyword.iter().filter_map(|h| dated(&h.path, h.score)).collect(), options.now);
+            rerank_by_use(keyword.iter().filter_map(|h| dated(&h.path, h.score)).collect(), options.now);
         let ranges: HashMap<&str, &Range<usize>> = semantic.iter().map(|h| (h.0.as_str(), &h.2)).collect();
-        let semantic =
-            rerank_by_recency(semantic.iter().filter_map(|h| dated(&h.0, h.1)).collect(), options.now);
+        let semantic = rerank_by_use(semantic.iter().filter_map(|h| dated(&h.0, h.1)).collect(), options.now);
 
         let fused = reciprocal_rank_fusion(&[keyword.as_slice(), semantic.as_slice()], RRF_K);
         Ok(fused
@@ -399,6 +470,7 @@ impl Service {
         access: &Access,
         candidate: &Candidate,
         terms: &QueryTerms,
+        include_archived: bool,
     ) -> Option<Passage> {
         // Candidates were filtered already; this check is what guarantees
         // that no excerpt is ever cut from a note the caller cannot read.
@@ -407,6 +479,12 @@ impl Service {
         }
         let bytes = self.vault(brain).ok()?.read(&NotePath::parse(&candidate.path).ok()?).ok()?;
         let text = String::from_utf8_lossy(&bytes);
+        // Archived passages are shown only to who asked for them, and only
+        // for a note found by its words: the vectors know the visible text
+        // alone, and their ranges are counted in it.
+        let whole = include_archived && candidate.matched != MatchKind::Semantic;
+        let archived = include_archived && memex_archive::note_state(&text).shelved();
+        let text = if whole { text } else { crate::archive::searchable_text(&candidate.path, text) };
         let text = &text[..floor_boundary(&text, MAX_TEXT_BYTES)];
         let title = links::title_of(&candidate.path, text);
         let chunks = chunk_markdown(text, &NoteContext::default(), &ChunkOptions::default());
@@ -427,6 +505,7 @@ impl Service {
             matched: None,
             links: Vec::new(),
             title,
+            archived,
         })
     }
 

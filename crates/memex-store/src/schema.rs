@@ -345,4 +345,19 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE changes ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX changes_unread ON changes(brain_id, path) WHERE unread = 1;
     "#,
+    // 8 — when notes were last read (demotion by use)
+    r#"
+    -- When a note of a brain stored in clear was last read through Memex,
+    -- by a person or an AI client, and how many times. Written in batches,
+    -- so the latest reads may be missing after a crash. Nothing is kept
+    -- for encrypted brains: which notes are read, and when, is not on
+    -- their disk today.
+    CREATE TABLE file_reads (
+        brain_id TEXT NOT NULL REFERENCES brains(id) ON DELETE CASCADE,
+        path     TEXT NOT NULL,
+        read_at  INTEGER NOT NULL,
+        reads    INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (brain_id, path)
+    );
+    "#,
 ];

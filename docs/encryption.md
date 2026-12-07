@@ -168,6 +168,14 @@ instances too.
 Notification e-mails and webhooks about an encrypted brain name the brain
 and the person, never a folder or a note.
 
+**Archiving adds nothing to what is stored in clear.** Whether a note or a
+passage is archived is written in the note itself, which is encrypted like
+the rest of its content, and the search index that knows it is encrypted
+too. Which notes are opened, and when, is **not recorded** for an encrypted
+brain: the list of notes to sort and the ranking of search use the last
+modification only there (the time of a change is metadata that was already
+kept).
+
 ### Lost keys are lost
 
 A wrong or missing key is always an error (`error-brain-locked`,

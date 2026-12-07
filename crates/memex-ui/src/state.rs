@@ -75,6 +75,10 @@ pub enum Modal {
     Share {
         path: String,
     },
+    /// Say which note replaces the note `path`.
+    Supersede {
+        path: String,
+    },
     NewBrain,
     /// Encrypt the clear brain `slug`.
     EncryptBrain {
@@ -139,6 +143,8 @@ pub struct AppState {
     /// UNIX seconds, refreshed regularly: relative times depend on it.
     pub now: RwSignal<i64>,
     pub edit_mode: RwSignal<bool>,
+    /// The explorer leaves archived notes out (they are shown muted otherwise).
+    pub hide_archived: RwSignal<bool>,
     pub right_open: RwSignal<bool>,
     pub explorer_open: RwSignal<bool>,
     pub explorer_width: RwSignal<f64>,
@@ -179,6 +185,7 @@ const K_THEME: &str = "memex.theme";
 const K_SEARCH_MODE: &str = "memex.search.mode";
 const K_BRAIN: &str = "memex.brain";
 const K_EDIT: &str = "memex.edit";
+const K_HIDE_ARCHIVED: &str = "memex.archived.hide";
 const K_RIGHT: &str = "memex.right";
 const K_EXPLORER: &str = "memex.explorer";
 const K_EXPLORER_W: &str = "memex.explorer.width";
@@ -246,6 +253,7 @@ pub fn init() -> AppState {
         presence: RwSignal::new(HashMap::new()),
         now: RwSignal::new(util::now()),
         edit_mode: RwSignal::new(util::store_get(K_EDIT).as_deref() == Some("1")),
+        hide_archived: RwSignal::new(util::store_get(K_HIDE_ARCHIVED).as_deref() == Some("1")),
         right_open: RwSignal::new(util::store_get(K_RIGHT).as_deref() != Some("0")),
         explorer_open: RwSignal::new(util::store_get(K_EXPLORER).as_deref() != Some("0")),
         explorer_width: RwSignal::new(
@@ -792,6 +800,30 @@ impl AppState {
     pub fn set_edit_mode(&self, edit: bool) {
         self.edit_mode.set(edit);
         util::store_set(K_EDIT, if edit { "1" } else { "0" });
+    }
+
+    pub fn set_hide_archived(&self, hide: bool) {
+        self.hide_archived.set(hide);
+        util::store_set(K_HIDE_ARCHIVED, if hide { "1" } else { "0" });
+    }
+
+    /// Archives notes or restores them, as one entry of the history.
+    pub fn archive_notes(&self, paths: Vec<String>, archived: bool) {
+        let this = *self;
+        let slug = self.slug.get_untracked();
+        spawn_local(async move {
+            let count = paths.len().to_string();
+            let body = serde_json::json!({ "paths": paths, "archived": archived });
+            let url = format!("/brains/{}/archive", crate::logic::paths::encode_segment(&slug));
+            match api::exec("POST", &url, Some(&body)).await {
+                Ok(()) => {
+                    let key = if archived { "ui-toast-archived" } else { "ui-toast-restored" };
+                    this.success(crate::i18n::tua(key, &[("n", &count)]));
+                    this.load_tree().await;
+                }
+                Err(e) => this.error(&e),
+            }
+        });
     }
 
     pub fn toggle_right(&self) {

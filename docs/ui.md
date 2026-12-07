@@ -122,7 +122,7 @@ against the real one: the desktop core without a window (`desktop-headless` exam
 `memex-desktop`) connected to a real server. The steps that need forced states are skipped
 there.
 
-Four suites run in turn, sharing `e2e/lib.js`:
+The suites share `e2e/lib.js`:
 
 - `suite.js` — the web UI against the real server;
 - `desktop.js` — the desktop mode. The local instance of the desktop app is played by
@@ -134,7 +134,12 @@ Four suites run in turn, sharing `e2e/lib.js`:
   otherwise that part prints `skipped: backend not available`;
 - `hosted.js` — open registration, quotas, sharing by e-mail and the feedback links, against a
   server of its own (opening sign-ups changes what members see of each other). E-mail goes to
-  a listener of the script, through a Resend channel whose API address points at it.
+  a listener of the script, through a Resend channel whose API address points at it;
+- `forgetting.js` — soft forgetting, against a server of its own: archiving a note from the
+  explorer, "replaced by", archiving a section or the selected lines from the editor,
+  restoring from the reading view, and the "To sort" view. Notes cannot be aged through the
+  API, so that view is shown a list of real notes in place of the server's answer; the
+  archive actions go to the server.
 
 ## Optional capabilities
 
@@ -163,6 +168,29 @@ without the shell, or when a command is rejected, the UI falls back as described
 | `check_for_updates` | none | `{ available, version?, notes? }` | *Check for updates*, answered inline | no button |
 | `save_file` | `{ url, name }` (absolute URL) | ignored | saving an attachment on a phone, only when `app_info.save_file` is true | no download action on a phone |
 | `open_external` | `{ url }` | ignored | links that leave the app | a new tab |
+
+## Soft forgetting
+
+Nothing is deleted or archived on its own; the app only offers.
+
+- **A note** is archived or restored from its menu (explorer, or the "…" of the note), or
+  marked as *replaced by* another note. It stays in the explorer, muted; a button at the top
+  of the explorer hides archived notes or shows them again (remembered per device). The note
+  shows a banner saying it is archived, or which note replaces it, with a one-click
+  *Restore*. Folders cannot be archived.
+- **A passage** is archived from the editor: the archive button acts on the selected lines,
+  or on the whole section when the cursor is on a heading; on an archived passage the same
+  button restores it. Archived passages are shown muted, in the editor and in the reading
+  view, where each has a *Restore* button. They are two marker lines in the Markdown
+  (`<!-- memex:archived -->` … `<!-- /memex:archived -->`), so they can also be typed or
+  removed by hand.
+- **Search and graph** leave archived notes and passages out; each has a button to include them.
+- **To sort** (activity bar, command palette, phone: *More*) lists the notes of the brain
+  that nobody modified or opened for 180 days, with one-click archiving and a multiple
+  selection archived as one entry of the history.
+
+The rules about markers live in the `memex-archive` crate, compiled into the app and the
+server alike (`src/logic/archive.rs` is the thin layer over it).
 
 ## History and diff
 

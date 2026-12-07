@@ -207,6 +207,7 @@ impl Service {
             docs.push((f.path, text));
         }
         index.upsert_many(&docs)?;
+        memex_search::mark_rebuilt(&self.index_dir(brain))?;
         Ok(docs.len())
     }
 

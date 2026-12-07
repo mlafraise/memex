@@ -22,6 +22,7 @@ pub fn SearchView() -> impl IntoView {
     let busy = RwSignal::new(false);
     let timer = StoredValue::new(0i32);
 
+    let include_archived = RwSignal::new(false);
     let used = RwSignal::new(Mode::Keyword);
     let retry = RwSignal::new(0u32);
     Effect::new(move |_| {
@@ -29,6 +30,7 @@ pub fn SearchView() -> impl IntoView {
         let slug = state.slug.get();
         state.search_mode.track();
         retry.track();
+        let archived = include_archived.get();
         util::clear_timeout(timer.get_value());
         if q.is_empty() || slug.is_empty() {
             hits.set(None);
@@ -40,7 +42,11 @@ pub fn SearchView() -> impl IntoView {
             move || {
                 state::nav_replace(&format!("/search?q={}", util::encode_query(&q)));
                 spawn_local(async move {
-                    let res = api::get::<SearchHits>(&search_path(&slug, &q, 50)).await;
+                    let mut path = search_path(&slug, &q, 50);
+                    if archived {
+                        path.push_str("&include_archived=true");
+                    }
+                    let res = api::get::<SearchHits>(&path).await;
                     if query.try_get_untracked().map(|now| now.trim() == q).unwrap_or(false) {
                         match res {
                             Ok(h) => {
@@ -89,6 +95,18 @@ pub fn SearchView() -> impl IntoView {
                 <input type="search" placeholder=tr("ui-search-placeholder") aria-label=tr("ui-search") bind:value=query />
             </div>
             <ModeSwitch />
+            // A button, not a box: the search field is the only input of this page.
+            <button
+                class="btn small toggle"
+                class:on=move || include_archived.get()
+                type="button"
+                data-action="include-archived"
+                aria-pressed=move || if include_archived.get() { "true" } else { "false" }
+                on:click=move |_| include_archived.update(|on| *on = !*on)
+            >
+                {icon("archive")}
+                <span>{tr("ui-search-include-archived")}</span>
+            </button>
             <p class="muted" role="status" style="min-height:1.5em">
                 {move || {
                     if busy.get() {
@@ -117,10 +135,12 @@ pub fn SearchView() -> impl IntoView {
                     <div class="list" data-list="hits">
                         {list.into_iter().map(|h| {
                             let title = if h.title.is_empty() { paths::title_of(&h.path).to_string() } else { h.title.clone() };
+                            let archived = state.entry_untracked(&h.path).is_some_and(|e| e.archived);
                             view! {
-                                <a class="hit" href=url_for(&state.slug.get_untracked(), &h.path)>
+                                <a class="hit" class:archived=archived href=url_for(&state.slug.get_untracked(), &h.path)>
                                     <span class="title">
                                         {title}
+                                        {archived.then(|| view! { <span class="pill neutral" data-badge="archived">{tr("ui-archived")}</span> })}
                                         {by_meaning_only(h.match_kind.as_deref()).then(|| view! { <span class="pill accent meaning" data-badge="meaning">{tr("ui-search-by-meaning")}</span> })}
                                     </span>
                                     <span class="path">{h.path.clone()}</span>

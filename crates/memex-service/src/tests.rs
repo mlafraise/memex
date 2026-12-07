@@ -1,6 +1,7 @@
 use super::*;
 use memex_core::{Change, FileMeta, Level, Restriction, Role, User, Via};
 
+mod archive;
 mod autosave;
 
 struct Env {

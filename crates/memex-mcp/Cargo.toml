@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+memex-archive.workspace = true
 memex-core.workspace = true
 memex-service.workspace = true
 axum.workspace = true

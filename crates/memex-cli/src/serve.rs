@@ -225,6 +225,10 @@ fn spawn_housekeeping(svc: Arc<Service>) {
             let svc = idle.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 svc.close_idle_brains();
+                // Reads noted since the last pass, in one transaction.
+                if let Err(e) = svc.flush_reads() {
+                    tracing::warn!("cannot record when notes were read: {e}");
+                }
                 release_freed_memory();
             })
             .await;

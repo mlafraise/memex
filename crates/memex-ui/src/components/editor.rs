@@ -2,6 +2,7 @@
 //! (see `crates/memex-ui/editor`). Falls back to a plain `<textarea>` when
 //! the bundle cannot be loaded.
 
+use crate::logic::archive;
 use crate::logic::paths;
 use crate::state::{app, Theme};
 use leptos::prelude::*;
@@ -35,6 +36,12 @@ extern "C" {
     fn set_theme(this: &EditorHandle, theme: &str);
     #[wasm_bindgen(method, js_name = setNotes)]
     fn set_notes(this: &EditorHandle, notes: &JsValue);
+    #[wasm_bindgen(method, js_name = applyDoc)]
+    fn apply_doc(this: &EditorHandle, text: &str);
+    #[wasm_bindgen(method, js_name = selectionLines)]
+    fn selection_lines(this: &EditorHandle) -> js_sys::Array;
+    #[wasm_bindgen(method, js_name = setArchived)]
+    fn set_archived(this: &EditorHandle, pairs: &JsValue);
     #[wasm_bindgen(method)]
     fn exec(this: &EditorHandle, command: &str);
     #[wasm_bindgen(method)]
@@ -69,11 +76,14 @@ fn set(obj: &js_sys::Object, key: &str, value: &JsValue) {
 
 /// `text` is the source of truth shared with the note view: the editor
 /// writes to it on every change, and re-reads it when `remote_rev` changes
-/// (the note was reloaded or merged on the server).
+/// (the note was reloaded or merged on the server). Each change of
+/// `archive` archives the selected lines, or restores the archived
+/// passage the cursor is in.
 #[component]
 pub fn Editor(
     text: RwSignal<String>,
     remote_rev: RwSignal<u32>,
+    archive: RwSignal<u32>,
     #[prop(into)] on_change: Callback<()>,
     #[prop(into)] on_save: Callback<()>,
     #[prop(into)] on_open_link: Callback<String>,
@@ -86,6 +96,7 @@ pub fn Editor(
     let ready = RwSignal::new(false);
     let alive = StoredValue::new(true);
     let label = StoredValue::new(label);
+    let area = NodeRef::<leptos::html::Textarea>::new();
 
     Effect::new(move |started: Option<bool>| {
         if started == Some(true) {
@@ -166,6 +177,69 @@ pub fn Editor(
         }
     });
 
+    // Archived passages are shown muted.
+    Effect::new(move |_| {
+        let pairs = text.with(|t| archive::archived_lines(t));
+        if ready.get() {
+            let list: js_sys::Array = pairs.into_iter().map(JsValue::from).collect();
+            live.with_value(|l| {
+                if let Some(l) = l {
+                    l.handle.set_archived(&list);
+                }
+            });
+        }
+    });
+
+    // Archive the selection, or restore the passage it is in.
+    Effect::new(move |prev: Option<u32>| {
+        let asked = archive.get();
+        if prev.is_none() || prev == Some(asked) {
+            return asked;
+        }
+        let source = text.get_untracked();
+        let lines = if fallback.get_untracked() {
+            area.get_untracked().map(|el| {
+                let at = |units: Result<Option<u32>, JsValue>| {
+                    archive::byte_of_utf16(&source, units.ok().flatten().unwrap_or(0) as usize)
+                };
+                archive::lines_of_selection(&source, at(el.selection_start()), at(el.selection_end()))
+            })
+        } else {
+            live.with_value(|l| {
+                l.as_ref().map(|l| {
+                    let lines = l.handle.selection_lines();
+                    let line = |i: u32| lines.get(i).as_f64().unwrap_or(0.0) as usize;
+                    (line(0), line(1))
+                })
+            })
+        };
+        let Some((first, last)) = lines else { return asked };
+        match archive::toggle_selection(&source, first, last) {
+            Ok(done) => {
+                let restored = matches!(done, archive::Toggled::Restored(_));
+                let new = done.into_text();
+                if fallback.get_untracked() {
+                    text.set(new);
+                    on_change.run(());
+                } else {
+                    // Reported back through `onChange`, like something typed.
+                    live.with_value(|l| {
+                        if let Some(l) = l {
+                            l.handle.apply_doc(&new);
+                        }
+                    });
+                }
+                state.info(crate::i18n::tu(if restored {
+                    "ui-passage-restored"
+                } else {
+                    "ui-passage-archived"
+                }));
+            }
+            Err(key) => state.error_text(crate::i18n::tu(key)),
+        }
+        asked
+    });
+
     // Wiki-link completion follows the tree.
     Effect::new(move |_| {
         state.tree.track();
@@ -194,6 +268,7 @@ pub fn Editor(
             fallback=move || view! {
                 <textarea
                     class="editor-fallback"
+                    node_ref=area
                     aria-label=label.get_value()
                     prop:value=move || text.get()
                     on:input=move |e| {

@@ -127,7 +127,7 @@ invitation that was not sent by an administrator answers 409
 | GET | `/brains` | → `{brains: [{id, slug, name, created_by, created_at, seq, level, file_count, encrypted?, locked?, converting?}]}`. See [Encrypted brains](#encrypted-brains). |
 | POST | `/brains` | `{name, encrypted?}` → `{brain}` |
 | GET / PATCH / DELETE | `/brains/{brain}` | PATCH `{name}`. Owner of the root only. An administrator may DELETE any brain, including one they cannot open. |
-| GET | `/brains/{brain}/tree` | → `{entries: [{path, is_dir, size, hash, updated_at, updated_by, level, restricted}], seq}` — the whole visible tree, sorted by path |
+| GET | `/brains/{brain}/tree` | → `{entries: [{path, is_dir, size, hash, updated_at, updated_by, level, restricted, archived?}], seq}` — the whole visible tree, sorted by path. `archived` is present (and true) on a note that is archived or replaced by another. |
 | GET | `/brains/{brain}/files/{path}` | raw content. Headers: `X-Memex-Hash`, `X-Memex-Seq`, `X-Memex-Updated-At`. `?seq=N` reads an old version, `?download=1` forces a download. |
 | PUT | `/brains/{brain}/files/{path}` | raw body (≤ 50 MB). Query: `mode=overwrite\|create\|merge`, `base=<hash>` (merge), `if_match=<hash>`, `autosave=1` (a save of the editor, see [History entries](#history-entries)). → `{outcome, meta, content?, conflict_path?, conflict_meta?}` |
 | DELETE | `/brains/{brain}/files/{path}` | file or folder (recursive). `?if_match=`. → `{deleted}` |
@@ -135,8 +135,12 @@ invitation that was not sent by an administrator answers 409
 | POST | `/brains/{brain}/folders` | `{path}` → 204 |
 | GET | `/brains/{brain}/history/{path}` | → `{changes: [{seq, path, op, hash, prev_hash, size, author_id, author_name, via, client, commit_oid, at, moved_from, moved_to}]}` newest first: the [entries of the history](#history-entries) |
 | GET | `/brains/{brain}/links/{path}` | → `{outgoing, incoming, unresolved}` |
-| GET | `/brains/{brain}/search?q=&limit=&mode=` | → `{hits: [{path, title, snippet, score, match}], mode, semantic_available}`. See [Search](#search). |
-| GET | `/brains/{brain}/graph` | → `{nodes: [{path, title, degree}], edges: [{source, target}]}` |
+| GET | `/brains/{brain}/search?q=&limit=&mode=&include_archived=` | → `{hits: [{path, title, snippet, score, match}], mode, semantic_available}`. See [Search](#search). |
+| GET | `/brains/{brain}/graph?include_archived=` | → `{nodes: [{path, title, degree, archived?}], edges: [{source, target}]}`. Archived notes and their links are left out unless `include_archived` is set. |
+| POST | `/brains/{brain}/archive` | `{paths: [..], archived}` → `{files: [meta]}`. Archives notes or restores them. See [Soft forgetting](#soft-forgetting). |
+| POST | `/brains/{brain}/archive/passage` | `{path, archived, lines?: [first, last], section?, text?, all?, if_match?}` → `{meta}`. Archives or restores a passage of a note. |
+| POST | `/brains/{brain}/supersede` | `{path, by}` → `{meta}`. Marks a note as replaced by the note `by`; `by: null` removes the mark. |
+| GET | `/brains/{brain}/to-sort?days=&limit=` | → `{notes: [{path, size, updated_at, read_at, reads, level}], total, older_than_days, reads_recorded, now}`: notes nobody modified or read for a long time. |
 | GET | `/brains/{brain}/changes?limit=` | → `{changes, now}` recent activity |
 | GET | `/brains/{brain}/grants` | → `{grants: [{path, user_id, user_name, user_email, level}]}` on folders the caller owns |
 | PUT | `/brains/{brain}/grants` | `{path, user_id, level}` or `{path, email, level}` → 204. See [Sharing by e-mail](#sharing-by-e-mail). |
@@ -233,7 +237,65 @@ Each hit has:
   `keyword` mode, cosine similarity in `semantic` mode, the fused rank score
   in `hybrid` mode.
 
-Only notes the caller can read are searched, in every mode.
+Only notes the caller can read are searched, in every mode. Archived notes,
+notes replaced by another and archived passages are left out unless
+`include_archived` is `true` (or `1`); see [Soft forgetting](#soft-forgetting).
+
+### Soft forgetting
+
+Forgetting demotes, it never deletes. An archived note stays where it is,
+readable, editable, in the history, in sync and in exports; search and the
+graph leave it out by default. Nothing is ever archived automatically.
+
+The state is in the Markdown of the note, so every action below is an
+ordinary write: one entry of the history, one change for sync, and the same
+rule for permissions as any write (the caller must be able to write each
+note; a note they cannot read answers `404`).
+
+- **A note** is archived by `archived: true` in its front matter.
+  `POST /brains/{brain}/archive` sets or removes it on every note of `paths`
+  as one entry of the history, or does nothing at all if one of the paths is
+  refused. A note already in the wanted state is left untouched. Restoring
+  also removes `superseded_by`. Only Markdown notes can be archived
+  (`error-not-a-note`); folders cannot.
+- **Replaced by.** `POST /brains/{brain}/supersede` writes
+  `superseded_by: "[[Folder/Note]]"` in the front matter. `by` must be another
+  Markdown note of the same brain that the caller can read
+  (`error-supersede-target`, or `404`). Search and the graph treat the note
+  as archived.
+- **A passage** is archived by two marker lines around it, each alone on its
+  line: `<!-- memex:archived -->` and `<!-- /memex:archived -->`.
+  `POST /brains/{brain}/archive/passage` adds them (`archived: true`) or
+  removes them (`archived: false`) around the lines designated by exactly one
+  of `lines` (first and last line, counted from 1), `section` (a heading
+  title or a path such as `Travel > Expenses`: the section with its
+  sub-sections), `text` (exact text that occurs once) or, to restore only,
+  `all: true` (every archived passage of the note). To restore, any line of
+  the passage designates it. The lines are widened to whole blocks: blank
+  lines at the ends are left out, and a code block or an archived passage
+  that the lines cut through is taken whole. With `if_match`, nothing is done
+  unless the note still has that hash (`409 error-conflict`). Errors:
+  `error-archive-empty`, `error-archive-front-matter`,
+  `error-already-archived` (409), `error-archive-markers`,
+  `error-not-archived`, `error-no-section`, `error-no-match`,
+  `error-ambiguous-match`.
+
+  Markers inside a code block or the front matter are text. A start marker
+  pairs with the next unpaired end marker; a marker that pairs with nothing
+  is ignored, and the note then reads in full: malformed markers never hide
+  text. Text between markers stays in the file and is returned by
+  `GET /brains/{brain}/files/{path}` like the rest.
+- **To sort.** `GET /brains/{brain}/to-sort` lists the notes the caller can
+  read that are not archived and were neither modified nor read for `days`
+  (default 180), least recently used first, at most `limit` (default 200, at
+  most 1000); `total` counts them all. `read_at` and `reads` say when the note
+  was last read and how many times since reads are recorded. In an
+  [encrypted brain](#encrypted-brains) reads are not recorded
+  (`reads_recorded: false`): only the last modification counts there.
+
+A read is counted when a person or an AI client opens a text file through
+this API or through MCP; sync does not count. Reads are kept in memory and
+written at most every 30 seconds, never one write per read.
 
 ### Write outcomes
 

@@ -3,12 +3,13 @@
 //   const ed = create(parent, { doc, onChange, onSave, onOpenLink, readOnly, theme, notes });
 //   ed.setDoc(text)  ed.getDoc()  ed.setTheme("dark" | "light")  ed.setNotes([...paths])
 //   ed.setReadOnly(bool)  ed.exec("bold" | "italic" | "heading" | "list" | "task" | "link")
+//   ed.selectionLines()  ed.applyDoc(text)  ed.setArchived([first, last, ...])
 //   ed.focus()  ed.destroy()
 //
 // Colors come from the CSS variables of the app (see static/app.css), so the
 // same theme definition serves the dark and the light theme.
 
-import { Annotation, Compartment, EditorState } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -79,6 +80,7 @@ const baseTheme = (dark) =>
       ".cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "var(--accent-soft)", color: "var(--text)" },
       ".cm-completionDetail": { color: "var(--muted)", fontStyle: "normal", marginLeft: "0.8em" },
       ".cm-wikilink": { color: "var(--accent-text)" },
+      ".cm-line.cm-archived": { opacity: "0.5", boxShadow: "inset 2px 0 0 var(--border)", backgroundColor: "var(--card-2)" },
       ".cm-placeholder": { color: "var(--faint)" },
     },
     { dark },
@@ -119,6 +121,32 @@ const wikiLinks = ViewPlugin.fromClass(
   },
   { decorations: (v) => v.decorations },
 );
+
+// Archived passages are shown muted. Which lines they are is decided by
+// the app (the rules are shared with the server) and given through
+// `setArchived`: pairs of line indexes, from 0, both included.
+const setArchivedLines = StateEffect.define();
+const archivedLine = Decoration.line({ class: "cm-archived" });
+
+function archivedDecorations(doc, pairs) {
+  const marks = [];
+  for (let i = 0; i + 1 < pairs.length; i += 2) {
+    const last = Math.min(pairs[i + 1] + 1, doc.lines);
+    for (let n = pairs[i] + 1; n <= last; n++) marks.push(archivedLine.range(doc.line(n).from));
+  }
+  return Decoration.set(marks, true);
+}
+
+const archivedField = StateField.define({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setArchivedLines)) return archivedDecorations(tr.state.doc, effect.value);
+    }
+    return tr.docChanged ? value.map(tr.changes) : value;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
 
 // Target of the wiki link under `pos`, without alias and heading.
 function wikiTargetAt(state, pos) {
@@ -184,6 +212,7 @@ export function create(parent, options) {
         yamlFrontmatter({ content: markdown({ base: markdownLanguage }) }),
         syntaxHighlighting(highlight),
         wikiLinks,
+        archivedField,
         autocompletion({ override: [wikiCompletion], icons: false }),
         placeholder(opts.placeholder || ""),
         keymap.of([
@@ -246,6 +275,36 @@ export function create(parent, options) {
         changes: { from: start, to: endOld, insert: text.slice(start, endNew) },
         annotations: remote.of(true),
       });
+    },
+    // Like `setDoc`, but as an edit of the user: it is reported through
+    // `onChange` and can be undone.
+    applyDoc(text) {
+      const old = view.state.doc.toString();
+      if (old === text) return;
+      let start = 0;
+      const max = Math.min(old.length, text.length);
+      while (start < max && old.charCodeAt(start) === text.charCodeAt(start)) start++;
+      let endOld = old.length;
+      let endNew = text.length;
+      while (endOld > start && endNew > start && old.charCodeAt(endOld - 1) === text.charCodeAt(endNew - 1)) {
+        endOld--;
+        endNew--;
+      }
+      view.dispatch({ changes: { from: start, to: endOld, insert: text.slice(start, endNew) }, userEvent: "input" });
+      view.focus();
+    },
+    // First and last line of the selection, from 0. A selection that ends
+    // at the start of a line does not take that line.
+    selectionLines() {
+      const { doc, selection } = view.state;
+      const range = selection.main;
+      const first = doc.lineAt(range.from);
+      let last = doc.lineAt(range.to);
+      if (!range.empty && last.from === range.to && last.number > first.number) last = doc.line(last.number - 1);
+      return [first.number - 1, last.number - 1];
+    },
+    setArchived(pairs) {
+      view.dispatch({ effects: setArchivedLines.of(Array.from(pairs || [])) });
     },
     setTheme(name) {
       view.dispatch({ effects: themeConf.reconfigure(baseTheme(name !== "light")) });
