@@ -1006,11 +1006,11 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memex-archive"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 
 [[package]]
 name = "memex-i18n"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "fluent-templates",
  "unic-langid",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "memex-ui"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "console_error_panic_hook",
  "gloo-net",
