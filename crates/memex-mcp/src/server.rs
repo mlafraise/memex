@@ -298,7 +298,13 @@ struct RecentChangesParams {
 impl MemexServer {
     #[tool(
         description = "List the brains (shared Markdown knowledge bases) you can access, with their id, slug, name, your permission level on the brain root (none, read, editor or owner; with `none` only some folders are visible) and the number of files you can read. Call this first.",
-        annotations(title = "List brains", read_only_hint = true, open_world_hint = false)
+        annotations(
+            title = "List brains",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_brains(&self, context: RequestContext<RoleServer>) -> ToolResult {
         self.run(&context, |service, p| {
@@ -344,7 +350,13 @@ impl MemexServer {
 
     #[tool(
         description = "List the folders and files under a folder of a brain. Files come with their size in bytes, content hash, last modification time and author, and your permission level on them; archived notes are marked `archived`.",
-        annotations(title = "List directory", read_only_hint = true, open_world_hint = false)
+        annotations(
+            title = "List directory",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_directory(
         &self,
@@ -400,7 +412,13 @@ impl MemexServer {
 
     #[tool(
         description = "Read a note: its text, its content hash (pass it as `expected_hash` to `write_note`), and when and by whom it was last changed. For a long note, set `outline` to get only its headings with their size in tokens, then `section` to read one of them. Archived passages are left out and counted in `archived_passages` (pass `include_archived` to get them); `archived` and `superseded_by` tell when the note itself is outdated.",
-        annotations(title = "Read note", read_only_hint = true, open_world_hint = false)
+        annotations(
+            title = "Read note",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn read_note(
         &self,
@@ -802,7 +820,13 @@ impl MemexServer {
 
     #[tool(
         description = "Find the passages of a brain that best answer a query, among the notes you can read. Full-text search, combined with search by meaning (any wording, any language) on servers that have it: `mode` in the answer is `hybrid` then, `keyword` otherwise. Each result is one passage of a note: path, title, heading path, excerpt, day of last change. Archived notes and passages are left out unless `include_archived` is set. The answer stops at `max_tokens` and says so with `truncated`; read more with `read_note` and its `section`.",
-        annotations(title = "Search notes", read_only_hint = true, open_world_hint = false)
+        annotations(
+            title = "Search notes",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn search(
         &self,
@@ -832,7 +856,13 @@ impl MemexServer {
 
     #[tool(
         description = "Show how a note is connected: `outgoing` are the notes it links to, `incoming` are the notes linking to it (backlinks), `unresolved` are its wiki links that point to no existing note.",
-        annotations(title = "Get links", read_only_hint = true, open_world_hint = false)
+        annotations(
+            title = "Get links",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_links(
         &self,
@@ -855,7 +885,13 @@ impl MemexServer {
 
     #[tool(
         description = "List the latest changes made in a brain, most recent first: which path, what happened (put = created or modified, delete), who did it, through which interface (web, mcp, sync, cli) and AI client, and when (UTC).",
-        annotations(title = "Recent changes", read_only_hint = true, open_world_hint = false)
+        annotations(
+            title = "Recent changes",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn recent_changes(
         &self,

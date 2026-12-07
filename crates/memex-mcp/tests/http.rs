@@ -310,6 +310,16 @@ async fn protocol_basics_are_stateless_json() {
             assert!(schema["required"].as_array().unwrap().contains(&json!("brain")), "{name}");
         }
         let annotations = &tool["annotations"];
+        // Every tool states all four hints, as booleans: some directories
+        // refuse a tool that leaves one out.
+        for hint in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            assert!(annotations[hint].is_boolean(), "{name}: {hint} is {}", annotations[hint]);
+        }
+        assert_eq!(annotations["openWorldHint"], false, "{name}");
+        if read_only.contains(&name) {
+            assert_eq!(annotations["destructiveHint"], false, "{name}");
+            assert_eq!(annotations["idempotentHint"], true, "{name}");
+        }
         assert_eq!(annotations["readOnlyHint"], read_only.contains(&name), "{name}");
         if ["delete_path", "write_note", "edit_note"].contains(&name) {
             assert_eq!(annotations["destructiveHint"], true, "{name}");
