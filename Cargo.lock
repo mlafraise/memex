@@ -3393,7 +3393,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memex-api"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3426,11 +3426,11 @@ dependencies = [
 
 [[package]]
 name = "memex-archive"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 
 [[package]]
 name = "memex-auth"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3450,7 +3450,7 @@ dependencies = [
 
 [[package]]
 name = "memex-cli"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "memex-core"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "blake3",
  "memex-crypt",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "memex-crypt"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "aes-siv",
  "argon2",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "memex-desktop"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3555,7 +3555,7 @@ dependencies = [
 
 [[package]]
 name = "memex-embed"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "flate2",
  "hex",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "memex-i18n"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "fluent-syntax",
  "fluent-templates",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "memex-mcp"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "axum",
  "memex-archive",
@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "memex-notify"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "memex-search"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "memex-archive",
  "memex-core",
@@ -3633,7 +3633,7 @@ dependencies = [
 
 [[package]]
 name = "memex-service"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "flate2",
  "memex-archive",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "memex-store"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "memex-core",
  "memex-crypt",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "memex-sync"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "memex-vault"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "crc32fast",
  "diffy",
@@ -6844,7 +6844,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 
 [[package]]
 name = "yasna"
