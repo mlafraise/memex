@@ -284,6 +284,9 @@ pub fn admin_update_user(
         for a in store.list_oauth_authorizations(&target.id)? {
             store.revoke_oauth_authorization(&a.id)?;
         }
+        for key in store.list_api_keys(Some(&target.id))? {
+            store.delete_api_key(&key.id)?;
+        }
     }
     audit(
         store,
@@ -709,6 +712,10 @@ pub fn reset_password_with(store: &Store, token: &str, new: &str, account_key: &
     // AI connections authorized meanwhile must not outlive it.
     for a in store.list_oauth_authorizations(&user.id)? {
         store.revoke_oauth_authorization(&a.id)?;
+    }
+    // Nor must the API keys made meanwhile.
+    for key in store.list_api_keys(Some(&user.id))? {
+        store.delete_api_key(&key.id)?;
     }
     Ok(user)
 }

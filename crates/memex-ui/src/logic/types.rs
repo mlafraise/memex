@@ -84,6 +84,9 @@ pub struct Status {
     /// Where the project lives; issues are reported there.
     #[serde(default)]
     pub repository_url: String,
+    /// Origins allowed to show this instance in a frame; empty when none.
+    #[serde(default)]
+    pub frame_ancestors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -142,6 +145,9 @@ pub struct Me {
     /// Present where encrypted brains are offered or in use.
     #[serde(default)]
     pub encryption: Option<Encryption>,
+    /// The instance lets people make API keys.
+    #[serde(default)]
+    pub api_keys: bool,
 }
 
 /// Where the account stands with encrypted brains.
@@ -603,6 +609,64 @@ pub struct Authorization {
     pub restrictions: Vec<Restriction>,
 }
 
+/// An API key, as listed (never with its secret).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct ApiKey {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub grants: Vec<Restriction>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+    /// Only in the answer to its creation.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct ApiKeys {
+    #[serde(default)]
+    pub api_keys: Vec<ApiKey>,
+    /// Every scope a key can hold.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// What a page of an embedded instance tells the page that frames it.
+/// It names the note, never its content.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EmbedMessage<'a> {
+    /// Always `memex`, to tell these messages from any other.
+    pub source: &'static str,
+    /// `note:open` or `note:saved`.
+    #[serde(rename = "type")]
+    pub kind: &'a str,
+    /// Address of the brain, as in the URL of the page.
+    pub brain: &'a str,
+    /// Path of the note in the brain.
+    pub path: &'a str,
+    /// `note:saved`: hash of the version now stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<&'a str>,
+}
+
+/// Whether a URL query asks for the embedded mode (`embed=1`), asks to
+/// leave it (`embed=0`), or says nothing.
+pub fn embed_param(query: &str) -> Option<bool> {
+    query
+        .trim_start_matches('?')
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(key, _)| *key == "embed")
+        .map(|(_, value)| value == "1")
+        .next_back()
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 pub struct Authorizations {
     #[serde(default)]
@@ -988,6 +1052,32 @@ pub enum ServerEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embed_mode_is_asked_for_in_the_query() {
+        assert_eq!(embed_param("?embed=1"), Some(true));
+        assert_eq!(embed_param("q=x&embed=1"), Some(true));
+        assert_eq!(embed_param("?embed=0"), Some(false));
+        assert_eq!(embed_param("?embed=true"), Some(false));
+        assert_eq!(embed_param("?embedded=1&x=embed=1"), None);
+        assert_eq!(embed_param(""), None);
+    }
+
+    /// What the framing page is told: where, never what.
+    #[test]
+    fn an_embed_message_names_the_note_and_nothing_else() {
+        let open =
+            EmbedMessage { source: "memex", kind: "note:open", brain: "notes", path: "A/b.md", hash: None };
+        assert_eq!(
+            serde_json::to_string(&open).unwrap(),
+            r#"{"source":"memex","type":"note:open","brain":"notes","path":"A/b.md"}"#
+        );
+        let saved = EmbedMessage { kind: "note:saved", hash: Some("h1"), ..open };
+        assert_eq!(
+            serde_json::to_string(&saved).unwrap(),
+            r#"{"source":"memex","type":"note:saved","brain":"notes","path":"A/b.md","hash":"h1"}"#
+        );
+    }
 
     #[test]
     fn levels_are_ordered() {

@@ -131,6 +131,7 @@ fn head_class() -> &'static str {
 
 #[component]
 pub fn FileView(path: String) -> impl IntoView {
+    crate::embed::tell("note:open", &app().slug.get_untracked(), &path, None);
     match paths::file_kind(&path) {
         FileKind::Markdown => view! { <NoteView path=path /> }.into_any(),
         _ => view! { <Viewer path=path /> }.into_any(),

@@ -349,6 +349,7 @@ pub fn Explorer(#[prop(into)] active: Signal<String>) -> impl IntoView {
                     aria-haspopup="menu"
                     aria-expanded=move || if switcher.get() { "true" } else { "false" }
                     title=tr("ui-switch-brain")
+                    disabled=crate::embed::on()
                     on:click=move |_| switcher.set(true)
                 >
                     <span>{move || state.brain().map(|b| b.name).unwrap_or_else(|| t("ui-no-brain"))}</span>

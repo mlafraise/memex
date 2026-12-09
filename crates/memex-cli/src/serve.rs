@@ -59,6 +59,7 @@ pub async fn run(config: Config) -> Result<()> {
             public_url: public_url.clone(),
             trusted_proxy: config.trusted_proxy,
             updater: updater.clone(),
+            integrations: config.integrations()?,
             ..Default::default()
         },
     );

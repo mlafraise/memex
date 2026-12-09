@@ -253,7 +253,10 @@ pub fn is_metadata_document_id(client_id: &str) -> bool {
     }
 }
 
-fn ip_is_public(ip: IpAddr) -> bool {
+/// Whether an address is on the public Internet: not loopback, private,
+/// link-local (cloud metadata services live there), carrier-grade NAT,
+/// multicast, or an IPv6 form that embeds an IPv4 address.
+pub fn ip_is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();

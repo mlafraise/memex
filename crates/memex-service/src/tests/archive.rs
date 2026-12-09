@@ -369,7 +369,9 @@ fn notes_left_alone_for_long_are_proposed_for_sorting() {
     put_aged(&e, "recent.md", "d\n", 30);
     put_aged(&e, "old-archived.md", "---\narchived: true\n---\ne\n", 400);
     put_aged(&e, "old.png", "f", 400);
-    put_aged(&e, "Private/hidden.md", "g\n", 400);
+    // A day older than old.md: two notes aged alike would be ordered by
+    // the second each of them was written in.
+    put_aged(&e, "Private/hidden.md", "g\n", 401);
     e.svc.read(&e.admin, &e.brain.id, "old-but-read.md").unwrap();
     let now = memex_core::now();
     let listed = |p: &Principal, days: Option<i64>| -> Vec<String> {

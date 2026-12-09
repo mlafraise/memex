@@ -57,6 +57,7 @@ fn via_label(c: &Change) -> String {
             "mcp" => t("ui-via-mcp"),
             "sync" => t("ui-via-sync"),
             "cli" => t("ui-via-cli"),
+            "api" => t("ui-via-api"),
             _ => t("ui-via-other"),
         },
     }

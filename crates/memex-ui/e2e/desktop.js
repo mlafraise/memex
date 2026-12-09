@@ -506,7 +506,10 @@ const PHONE_INFO = { version: '1.2.3', platform: 'ios', arch: 'aarch64', mobile:
     assert((await page.locator('input[name=remove_local_data]').count()) === 0, 'signing out never deletes notes');
     await page.locator('[data-note=disconnect-keeps]').waitFor();
     await page.locator('[data-action=disconnect-confirm]').click();
-    await page.waitForURL('**/connect');
+    // The address is watched rather than a navigation awaited: the app
+    // reloads here, and a navigation replaced by another one makes
+    // waitForURL fail with net::ERR_ABORTED.
+    await page.waitForFunction(() => location.pathname.endsWith('/connect'));
     const again = page.locator('[data-notice=sign-in-again]');
     await again.waitFor();
     assert((await again.getAttribute('data-space')) === space, 'the space is still there, asking for its account');
@@ -524,7 +527,7 @@ const PHONE_INFO = { version: '1.2.3', platform: 'ios', arch: 'aarch64', mobile:
     // The same account signs in again: the space is back as it was.
     await page.fill('input[name=password]', PASSWORD);
     await page.locator('[data-action=connect]').click();
-    await page.waitForURL(`**/b/${SLUG}`);
+    await page.waitForFunction((slug) => location.pathname.endsWith('/b/' + slug), SLUG);
     state = await D.get('/desktop/state');
     assert(state.spaces.length === 1 && state.space === space && state.connected, 'the same space, signed in again');
     if (!real) {

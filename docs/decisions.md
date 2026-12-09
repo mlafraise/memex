@@ -606,6 +606,82 @@ See [encryption.md](encryption.md) for the feature and
   third more disk. The benchmark is
   `crates/memex-service/tests/encryption_bench.rs`.
 
+## Integrations
+
+API keys, login links, framing, embedded mode, change feed, webhooks, the
+OpenAPI description ([integrations.md](integrations.md)).
+
+- **Off by default, turned on in the configuration file.** Not in the
+  administration pages: a login link opens an account and framing changes
+  the session cookie, and on an open instance an application administrator
+  must not be able to enable either from a browser. The keys are not
+  written to the file while they have their default value.
+- **A key is its account, capped.** Keys reuse `Principal` with
+  `restrictions` (as AI clients do) rather than a second permission
+  system, so every existing rule (open instances, encrypted brains,
+  redaction of moves) applies without new code, and rights are recomputed
+  per request. Scopes gate actions; grants gate folders.
+- **SHA-256, not Argon2, for keys and link tokens**: they are 256 random
+  bits, a slow hash would only slow every request.
+- **No keys on the events WebSocket or on MCP.** The socket caches rights
+  per connection and is invalidated by store epochs; adding a third kind
+  of caller there, for programs that are better served by a cursor, was
+  not worth the risk. MCP stays OAuth-only: per-user consent is its point.
+  The new tables are classified *neutral* for epochs: none changes what a
+  session or socket may see.
+- **Keys and webhooks are refused encrypted brains** rather than given a
+  way to hold a brain key: a long-lived bearer secret that also decrypts
+  would undo what encryption at rest is for.
+- **Login links: narrowest rule that still serves.** Administrators only;
+  on an open instance only for themselves (as `error-reset-link-private`
+  does for reset links); a key only for accounts its own invitations
+  created (recorded in `invitation_origins` / `user_origins`), never for
+  an administrator or itself, so a scoped key cannot be turned into a full
+  session of its creator.
+- **A login link is used by `POST`.** `GET` shows a page and consumes
+  nothing, which makes prefetch, previews and mail scanners harmless. The
+  page submits by itself only when framed (a frame is only possible from a
+  listed site, and nobody can click in the embedding flow); at top level
+  it waits for a click. That page sends `Referrer-Policy: same-origin`
+  instead of the usual `no-referrer`, because under the latter browsers
+  post forms with `Origin: null`, which the same-origin check refuses.
+- **Framing: `SameSite=None; Secure; Partitioned`, only when
+  `frame_ancestors` is set.** Without `None` no browser sends the cookie
+  in a cross-site frame. `Partitioned` limits the cookie to the embedding
+  site. The CSRF check is tightened in that mode (`Sec-Fetch-Site` must be
+  `same-origin` when present; a request with neither it nor `Origin` is
+  refused) since `SameSite` no longer helps. Only an allowlist of note
+  pages is framable; everything else, present and future, keeps `DENY`.
+- **Embedded mode is presentation only**, kept in `sessionStorage` so it
+  lasts for the frame and not beyond. `postMessage` targets each listed
+  origin explicitly.
+- **Webhooks are best-effort, the feed is the ledger.** Deliveries are in
+  memory (bounded, retried, dropped on restart); a durable queue was not
+  built because `changes?since=` already gives an exact, resumable record.
+  The sender lives in `memex-notify`, which already had `reqwest` and
+  `hmac`; it gained `tokio` (already in the workspace) to resolve hosts.
+  The address check is the one written for OAuth client metadata.
+- **The feed re-authenticates while it waits.** A long poll outlives the
+  moment its caller was checked; each later read starts from the request's
+  credentials again.
+- **OpenAPI from a table, held to the routes by a test.** axum offers no
+  listing of routes, and a generator would be a new dependency for one
+  file. The table lists every path and method with who may call it; a test
+  parses the route declarations and fails on any difference. Request and
+  response bodies are precise only for the integration endpoints.
+- **No base path.** `base_path = "/memex"` was left out rather than
+  shipped partly. Done properly it touches: about a hundred absolute links
+  and navigations in the web app and its router; absolute asset and
+  service-worker paths in `index.html`; the cookie path; every redirect
+  and e-mail link; OAuth metadata, whose well-known locations
+  (RFC 8414/9728) are defined at the root of the host and outside any
+  prefix Memex controls; the MCP resource URL that clients have stored;
+  and the desktop, mobile and sync clients, which build URLs from a host.
+  A prefix that works for pages but not for OAuth discovery or the apps
+  would be a setting that half works. A host name per instance is the
+  supported way, and it also keeps Memex's origin (cookies, storage)
+  apart from the embedding application's.
+
 ## License and contributions
 
 - **License: Apache License 2.0, `Apache-2.0`.** Memex is open source:

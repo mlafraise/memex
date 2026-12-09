@@ -402,6 +402,10 @@ impl Store {
         conn.execute("DELETE FROM email_verifications WHERE expires_at <= ?1", params![now])
             .map_err(db_err)?;
         conn.execute("DELETE FROM pending_shares WHERE expires_at <= ?1", params![now]).map_err(db_err)?;
+        // A day after they expired, so that a used link answers the same
+        // as an unknown one only once nobody could confuse the two.
+        conn.execute("DELETE FROM login_links WHERE expires_at <= ?1", params![now - 86_400])
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -506,6 +510,8 @@ impl Store {
     pub fn delete_brain(&self, id: &str) -> Result<()> {
         self.tx(|c| {
             c.execute("DELETE FROM oauth_authorization_scopes WHERE brain_id = ?1", params![id])?;
+            c.execute("DELETE FROM api_key_grants WHERE brain_id = ?1", params![id])?;
+            c.execute("DELETE FROM webhooks WHERE brain_id = ?1", params![id])?;
             c.execute("DELETE FROM brains WHERE id = ?1", params![id])?;
             Ok(())
         })?;
@@ -640,6 +646,17 @@ impl Store {
                  WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
                 params![brain_id, from, like_prefix(from)],
             )?;
+            c.execute(
+                "INSERT OR IGNORE INTO api_key_grants(key_id, brain_id, path, level)
+                 SELECT key_id, brain_id, ?3 || substr(path, ?4), level FROM api_key_grants
+                 WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?5 ESCAPE '\\')",
+                params![brain_id, from, to, skip, like_prefix(from)],
+            )?;
+            c.execute(
+                "DELETE FROM api_key_grants
+                 WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
+                params![brain_id, from, like_prefix(from)],
+            )?;
             Ok(())
         })
     }
@@ -655,6 +672,11 @@ impl Store {
             )?;
             c.execute(
                 "DELETE FROM oauth_authorization_scopes
+                 WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
+                params![brain_id, path, like_prefix(path)],
+            )?;
+            c.execute(
+                "DELETE FROM api_key_grants
                  WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
                 params![brain_id, path, like_prefix(path)],
             )?;

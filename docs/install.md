@@ -164,6 +164,19 @@ sudo memex config set update_mode notify
 `max_accounts` to `privacy_url` are for instances opened to people you do
 not know: [hosting](hosting.md) explains them.
 
+Five more settings exist in the configuration file only, and are edited
+there (`/etc/memex/config.toml`, then restart the service); `memex config`
+does not list them. All are off when absent. They let another application
+build on the instance and are explained in [integrations](integrations.md):
+
+| Setting | Meaning |
+| --- | --- |
+| `api_keys = true` | API keys can be created and used. |
+| `login_links = true` | An administrator, or a key allowed to, can make one-time login links. |
+| `frame_ancestors = ["https://app.example"]` | The sites that may show the pages of notes in a frame. `https` origins (or `http://localhost`), no wildcard; an invalid entry stops the server at start with the reason. Changes the session cookie to `SameSite=None; Secure; Partitioned`. |
+| `webhooks = true` | Outgoing webhooks can be created and are delivered. |
+| `webhooks_allow_private = true` | Webhooks may also go over plain `http` and to private addresses. Only where every account is trusted with the network of the server. |
+
 Where a setting is stored decides when a change applies:
 
 - **Database** settings are the ones of the administration pages of the app.

@@ -23,8 +23,32 @@ pub struct Config {
     pub public_url: String,
     /// Trust `X-Forwarded-*` headers (set when behind nginx, Apache or a tunnel).
     pub trusted_proxy: bool,
+    /// API keys can be created and used (see `docs/integrations.md`).
+    /// Like the settings below, off unless set, and not written to the
+    /// file while off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub api_keys: bool,
+    /// One-time login links can be created and used.
+    #[serde(skip_serializing_if = "is_false")]
+    pub login_links: bool,
+    /// Origins (`https://app.example`) allowed to show this instance in a
+    /// frame. Empty: nobody may.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub frame_ancestors: Vec<String>,
+    /// Outgoing webhooks can be created and are delivered.
+    #[serde(skip_serializing_if = "is_false")]
+    pub webhooks: bool,
+    /// Webhooks may be delivered over plain `http` and to private
+    /// addresses. Leave off unless every account is trusted with the
+    /// network the server is on.
+    #[serde(skip_serializing_if = "is_false")]
+    pub webhooks_allow_private: bool,
     pub tls: TlsConfig,
     pub tunnel: TunnelConfig,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -91,6 +115,11 @@ impl Default for Config {
             listen: SocketAddr::from(([127, 0, 0, 1], 8787)),
             public_url: String::new(),
             trusted_proxy: false,
+            api_keys: false,
+            login_links: false,
+            frame_ancestors: Vec::new(),
+            webhooks: false,
+            webhooks_allow_private: false,
             tls: TlsConfig::default(),
             tunnel: TunnelConfig::default(),
         }
@@ -113,6 +142,22 @@ impl Config {
         Ok(())
     }
 
+    /// The integration features this file turns on, checked: a list of
+    /// frame ancestors that is not made of plain origins stops the server
+    /// from starting rather than being half applied.
+    pub fn integrations(&self) -> Result<memex_api::Integrations> {
+        let frame_ancestors = memex_api::integrations::frame_ancestors(&self.frame_ancestors)
+            .map_err(|why| anyhow::anyhow!("frame_ancestors: {why}"))?;
+        Ok(memex_api::Integrations {
+            api_keys: self.api_keys,
+            login_links: self.login_links,
+            frame_ancestors,
+            webhooks: self.webhooks,
+            webhooks_allow_private: self.webhooks_allow_private,
+            webhook_backoff: None,
+        })
+    }
+
     /// The URL to show when no public URL is configured.
     pub fn local_url(&self) -> String {
         let scheme = if self.tls.mode == TlsMode::Acme { "https" } else { "http" };
@@ -131,5 +176,29 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        // Integration features are off, and a file that never mentioned
+        // them is written back without them.
+        assert_eq!(c.integrations().unwrap(), memex_api::Integrations::default());
+        for key in ["api_keys", "login_links", "frame_ancestors", "webhooks"] {
+            assert!(!text.contains(key), "{text}");
+        }
+    }
+
+    #[test]
+    fn integrations_are_read_and_checked() {
+        let c: Config = toml::from_str(
+            "api_keys = true\nlogin_links = true\nwebhooks = true\nframe_ancestors = [\"https://app.example/\"]\n\
+             [tls]\nmode = \"off\"\n",
+        )
+        .unwrap();
+        let on = c.integrations().unwrap();
+        assert!(on.api_keys && on.login_links && on.webhooks && !on.webhooks_allow_private);
+        assert_eq!(on.frame_ancestors, ["https://app.example"]);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        let bad: Config = toml::from_str("frame_ancestors = [\"*\"]\n").unwrap();
+        assert!(bad.integrations().is_err());
+        let bad: Config = toml::from_str("frame_ancestors = [\"http://app.example\"]\n").unwrap();
+        assert!(bad.integrations().is_err());
     }
 }

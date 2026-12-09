@@ -178,7 +178,9 @@ What remains the user's judgement:
 
 - CSRF: cookies are `SameSite=Lax`, and a state-changing request carrying an
   `Origin` header is refused unless it is the instance's own origin. The
-  WebSocket handshake is checked the same way.
+  WebSocket handshake is checked the same way. (An instance that lets
+  other sites frame it uses a different cookie and a stricter check: see
+  [Integrations](#integrations).)
 - CORS is open only on the OAuth protocol endpoints and `/mcp`, which never
   read cookies.
 - Pages are served with a strict Content-Security-Policy (own scripts and
@@ -337,6 +339,82 @@ model, exactly:
 - **Before conversion.** A brain encrypted after the fact was in clear
   before: older backups, snapshots and unallocated disk blocks may still
   hold it.
+
+## Integrations
+
+API keys, one-time login links, framing and outgoing webhooks
+([integrations](integrations.md)) are each off unless the configuration
+file turns it on. With none set, no code path of this section is
+reachable: a bearer token starting with `mx_` is refused like any unknown
+token, login-link pages answer 404, headers and cookie are unchanged, and
+nothing is delivered.
+
+**API keys.** A key is 256 random bits; only its SHA-256 is stored and the
+comparison is constant-time. It acts through the same `Principal` as
+everything else, as its account capped by its scopes and folders, so every
+rule above applies to it unchanged, re-evaluated at each request. It is
+refused on every account, administration, sharing and brain-management
+endpoint, on the events WebSocket and on MCP. Revoking is deleting the
+row; disabling an account or resetting its password deletes its keys.
+
+**Login links** are an account-takeover primitive by design, and are
+fenced accordingly: administrators only; where anyone can sign up, for the
+administrator's own account only; through a key, only for accounts that
+key's own invitations created, never an administrator. Tokens are 256
+bits, stored hashed, valid 60 seconds by default and 10 minutes at most,
+consumed by an atomic update. `GET` never consumes (prefetch, scanners);
+the `POST` that does must come from the instance's own origin. The
+redirect is a same-origin path, validated when stored and when used.
+Creation is rate-limited per creator and audited, as is use.
+
+**Framing.** Listing a site in `frame_ancestors` trusts that site with
+three things:
+
+- *Clickjacking of what it may frame.* The framing page can cover or
+  disguise Memex. Only the pages of notes can be framed; the screens where
+  one click gives something away (consent of an AI client, API keys,
+  account deletion, administration, password and invitation pages) keep
+  `frame-ancestors 'none'` and `X-Frame-Options: DENY`, and the app refuses
+  to render them inside a frame. A framing site can still trick a user
+  into editing or deleting notes they can edit.
+- *A weaker cookie.* To be sent inside a frame of another site the session
+  cookie is `SameSite=None; Secure; Partitioned`, so `SameSite` no longer
+  stops cross-site requests. The check on the request becomes the whole
+  defence and is stricter in this mode: a cookie-authenticated request that
+  changes state must carry `Origin` or `Sec-Fetch-Site`, `Origin` must be
+  the instance's own, and `Sec-Fetch-Site`, when present, must be
+  `same-origin`. A request showing neither header is refused. The
+  WebSocket handshake goes through the same check. `Partitioned` (CHIPS)
+  keeps the cookie of a frame separate per embedding site, in browsers
+  that implement it; in a browser that ignores the attribute the cookie is
+  an ordinary third-party cookie, which browsers increasingly block: the
+  frame then shows the sign-in page.
+- *What the frame is told.* In embedded mode Memex posts the brain and path
+  of the open note to the listed origins, never to `*`, never the content.
+
+Origins are validated at start (`https`, or `http` for localhost; no
+wildcard, no path).
+
+**Outgoing webhooks** make the server send requests to URLs chosen by
+users. The guard against server-side request forgery: `https` only, no
+credentials in the URL, host resolved at delivery with every resolved
+address required to be public (not loopback, private, link-local, CGNAT,
+multicast, or IPv4-embedding IPv6), connection pinned to the checked
+address, no redirects, no ambient proxy, 10-second limit, response body
+never read, nothing from the response stored but its status code.
+`webhooks_allow_private` removes the scheme and address rules and should
+stay off on any instance with accounts you do not fully trust. The signing
+secret is stored in clear (it has to sign), and is returned once. Payloads
+carry paths and hashes, never content; the owner's rights are re-evaluated
+before each attempt; encrypted brains have no webhooks. Residual risks: a
+webhook tells its receiver *when* notes under a folder change, and a
+receiver that does not verify signatures and timestamps can be fed forged
+or replayed events.
+
+**The description of the API** (`/api/v1/openapi.json`, `/api/v1/docs`) is
+public: it is identical on every instance and holds only what the
+published documentation does, plus the version that `/health` already
+gives.
 
 ## Known limitations
 

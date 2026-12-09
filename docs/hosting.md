@@ -30,6 +30,18 @@ people then only work in brains shared with them. On an instance that
 stays closed, `allow_member_brains` keeps its value (off by default) and
 the two quotas, if you set them, apply to members all the same.
 
+### Integration features on an open instance
+
+API keys, login links, framing and webhooks ([integrations](integrations.md))
+are off unless the configuration file turns them on, and an administrator
+of the application cannot turn them on from the browser. If you do turn
+them on where anyone can sign up, the rules of this page hold through
+them: an administrator's API key or webhook reaches no brain the
+administrator cannot read, and an administrator makes login links for
+their own account only (their key, only for the accounts it invited
+itself). Every account can create keys and webhooks for what it can
+already read; keep `webhooks_allow_private` off.
+
 ## E-mail is required
 
 Every sign-up must confirm its address by opening a link, so open

@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use memex_auth::accounts::{self, NewInvitation, SignUp};
+use memex_auth::apikeys;
 use memex_auth::keys::{self, ResetKeys};
 use memex_core::{Error, Level, NotePath, Role, User};
 use memex_notify::{AddressKind, Event};
@@ -51,10 +52,6 @@ fn ip(state: &AppState, headers: &HeaderMap, peer: &Peer) -> String {
     state.client_ip(headers, peer.0)
 }
 
-fn is_secure(state: &AppState, headers: &HeaderMap) -> bool {
-    state.is_https(headers)
-}
-
 fn locale_of(headers: &HeaderMap, requested: Option<&str>) -> String {
     match requested {
         Some(l) if !l.is_empty() => memex_i18n::normalize(l).to_string(),
@@ -81,6 +78,11 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
         status["terms_url"] = json!(hosting.terms_url);
         status["privacy_url"] = json!(hosting.privacy_url);
     }
+    // The sites that may frame the instance: its pages tell them, and
+    // nobody else, which note is open (see `docs/integrations.md`).
+    if state.integrations.framed() {
+        status["frame_ancestors"] = json!(state.integrations.frame_ancestors);
+    }
     if let Some(desktop) = &state.desktop {
         status["desktop"] = json!(true);
         status["connected"] = json!(desktop.connected.load(std::sync::atomic::Ordering::Relaxed));
@@ -100,7 +102,7 @@ fn signed_in(state: &AppState, headers: &HeaderMap, user: &User, token: &str, as
         body["token"] = json!(format!("{APP_TOKEN_PREFIX}{token}"));
         return Json(body).into_response();
     }
-    ([(SET_COOKIE, session_cookie(token, is_secure(state, headers)))], Json(body)).into_response()
+    ([(SET_COOKIE, session_cookie(state, headers, token))], Json(body)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -199,8 +201,7 @@ async fn logout(
     if let Some(session) = caller.0.and_then(|c| c.session) {
         state.run(move |svc| accounts::logout(&svc.store, &session)).await?;
     }
-    Ok(([(SET_COOKIE, session_cookie("", is_secure(&state, &headers)))], StatusCode::NO_CONTENT)
-        .into_response())
+    Ok(([(SET_COOKIE, session_cookie(&state, &headers, ""))], StatusCode::NO_CONTENT).into_response())
 }
 
 // ----- open registration -------------------------------------------------
@@ -355,6 +356,11 @@ async fn me(State(state): State<AppState>, caller: Caller) -> ApiResult<Json<Val
         // The administrator role opens no brain here (open registration).
         "brains_private": brains_private,
     });
+    // Present where a person can make API keys, so that the settings
+    // only show them there.
+    if !delegated && state.integrations.api_keys {
+        body["api_keys"] = json!(true);
+    }
     // Absent where encryption is neither offered nor in use: clients then
     // show nothing about it. The embedded instance of the desktop app
     // never offers it.
@@ -497,8 +503,7 @@ async fn delete_me(
         .await?;
     // Other people's lists of members and rights changed.
     state.svc.emit(memex_service::Event::brains_changed_for(around));
-    Ok(([(SET_COOKIE, session_cookie("", is_secure(&state, &headers)))], StatusCode::NO_CONTENT)
-        .into_response())
+    Ok(([(SET_COOKIE, session_cookie(&state, &headers, ""))], StatusCode::NO_CONTENT).into_response())
 }
 
 #[derive(Deserialize)]
@@ -704,8 +709,10 @@ async fn accept_invitation(
                     ));
                 }
             }
+            let invitation = accounts::peek_invitation(&svc.store, &token)?.id;
             let user =
                 accounts::accept_invitation(&svc.store, &token, &b.email, &b.name, &b.password, &locale)?;
+            svc.store.inherit_user_origin(&invitation, &user.id)?;
             let session = accounts::open_session_with_password(&svc.store, &user, &b.password, &ua)?;
             Ok((user, session))
         })
@@ -757,7 +764,7 @@ async fn create_invitation(
     caller: Caller,
     Json(b): Json<InvitationBody>,
 ) -> ApiResult<Json<Value>> {
-    let caller = caller.first_party()?;
+    let caller = caller.first_party_or_key(apikeys::SCOPE_INVITATIONS_CREATE)?;
     let inviter = caller.user.clone();
     let (email, send, role) = (b.email.clone(), b.send, b.role);
     let (inv, token) = state
@@ -768,13 +775,29 @@ async fn create_invitation(
             if svc.registration_open() && caller.user.role != Role::Admin && b.role != Role::Guest {
                 return Err(Error::forbidden());
             }
-            // Nobody can hand out rights they do not hold as owner.
+            // An API key never makes an administrator.
+            if caller.key.is_some() && b.role == Role::Admin {
+                return Err(Error::forbidden());
+            }
+            // Nobody can hand out rights they do not hold as owner. With
+            // an API key it is the account that must own the folder, and
+            // the key hands out no more than it may do there itself.
+            let owner = match &caller.key {
+                Some(_) => accounts::first_party(&caller.user, memex_core::Via::Api),
+                None => caller.principal.clone(),
+            };
             let mut grants = Vec::new();
             for g in b.grants {
                 let path = NotePath::parse(&g.path)?;
-                let (brain, access) = svc.open_brain(&caller.principal, &g.brain_id)?;
+                let (brain, access) = svc.open_brain(&owner, &g.brain_id)?;
                 if access.level(path.as_str()) < Level::Owner {
                     return Err(Error::forbidden());
+                }
+                if caller.key.is_some() {
+                    let within = svc.open_brain(&caller.principal, &g.brain_id)?.1;
+                    if within.level(path.as_str()) < g.level {
+                        return Err(Error::forbidden());
+                    }
                 }
                 grants.push(InvitationGrant {
                     path: svc.stored_path(&brain.id, path.as_str())?,
@@ -793,6 +816,19 @@ async fn create_invitation(
                     max_uses: b.max_uses.unwrap_or(1),
                 },
             )?;
+            if let Some(key) = &caller.key {
+                // Remembered: accounts made from this invitation are the
+                // ones the key may make login links for.
+                svc.store.set_invitation_origin(&inv.id, &key.id)?;
+                apikeys::audit(
+                    &svc.store,
+                    &caller.user,
+                    Some(&key.name),
+                    "invitation.created",
+                    &inv.id,
+                    "api key",
+                );
+            }
             for g in &mut inv.grants {
                 g.path = svc.readable_path(&caller.principal, &g.brain_id, std::mem::take(&mut g.path));
             }

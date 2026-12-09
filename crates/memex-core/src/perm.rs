@@ -90,6 +90,8 @@ pub enum Via {
     Mcp,
     Sync,
     Cli,
+    /// The REST API, called with an API key.
+    Api,
     /// Edits made directly on the server's disk, recorded by reconciliation.
     External,
 }
@@ -101,6 +103,7 @@ impl Via {
             Via::Mcp => "mcp",
             Via::Sync => "sync",
             Via::Cli => "cli",
+            Via::Api => "api",
             Via::External => "external",
         }
     }
@@ -109,6 +112,7 @@ impl Via {
             "mcp" => Via::Mcp,
             "sync" => Via::Sync,
             "cli" => Via::Cli,
+            "api" => Via::Api,
             "external" => Via::External,
             _ => Via::Web,
         }

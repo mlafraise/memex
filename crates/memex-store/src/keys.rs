@@ -386,6 +386,11 @@ impl Store {
             // Which notes were read, and when, is not kept for an
             // encrypted brain; what was noted names its notes in clear.
             c.execute("DELETE FROM file_reads WHERE brain_id = ?1", params![brain_id])?;
+            // An API key holds no brain key: what it was granted here ends,
+            // rather than leave folder names in clear.
+            c.execute("DELETE FROM api_key_grants WHERE brain_id = ?1", params![brain_id])?;
+            // Nor is anything about an encrypted brain told to another server.
+            c.execute("DELETE FROM webhooks WHERE brain_id = ?1", params![brain_id])?;
             for table in ["grants", "pending_shares", "oauth_authorization_scopes"] {
                 let paths: Vec<String> = c
                     .prepare(&format!("SELECT DISTINCT path FROM {table} WHERE brain_id = ?1 AND path != ''"))?

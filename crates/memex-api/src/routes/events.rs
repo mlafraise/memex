@@ -19,7 +19,7 @@
 //! with the database and the keys of the session, each time.
 
 use crate::error::ApiError;
-use crate::extract::{authenticate, same_origin, Caller};
+use crate::extract::{authenticate, bearer, csrf_safe, same_origin, Caller};
 use crate::hub::Next;
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -45,9 +45,16 @@ pub async fn events(
 ) -> Result<Response, ApiError> {
     // A WebSocket handshake is a GET that carries cookies: without this
     // check any website could open the stream as the visitor.
-    if !same_origin(&state, &headers) {
+    // A cookie that other sites can make the browser send (see
+    // `csrf_safe`) is held to the strict check; an app token is not a
+    // cookie and keeps the plain one.
+    let own =
+        if bearer(&headers).is_some() { same_origin(&state, &headers) } else { csrf_safe(&state, &headers) };
+    if !own {
         return Err(ApiError(Error::forbidden()));
     }
+    // First-party sessions only: an AI client or an API key follows a
+    // brain through its change feed instead.
     let caller = caller.first_party()?;
     Ok(ws.on_upgrade(move |socket| stream(state, headers, caller.principal.user_id, socket)))
 }

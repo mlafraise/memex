@@ -12,7 +12,9 @@
 # apps, on the test double), the `hosted` suite (open registration,
 # quotas, sharing by e-mail), the `forgetting` suite (archiving) and the
 # `encryption` suite (encrypted brains) then each run against a server of
-# their own.
+# their own. The `integrations` suite (API keys, login links, Memex in a
+# frame of another site) runs last, against a server whose configuration
+# turns those on.
 #
 # Each server is fresh, on a free port, with a temporary data directory;
 # the setup key is read from the server log.
@@ -33,12 +35,16 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 fi
 [ -x "$BIN" ] || { echo "missing $BIN: run cargo build -p memex-cli" >&2; exit 1; }
 
+free_port() {
+  node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})'
+}
+
 # Starts a server on a free port with a temporary data directory. Sets
 # `work`, `port` and `pid`, and `key` to the setup key read from its log.
 start_server() {
   work="$(mktemp -d "${TMPDIR:-/tmp}/memex-e2e-XXXXXX")"
-  port="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
-  printf 'data_dir = "%s/data"\nlisten = "127.0.0.1:%s"\n' "$work" "$port" > "$work/config.toml"
+  port="$(free_port)"
+  printf 'data_dir = "%s/data"\nlisten = "127.0.0.1:%s"\n%s' "$work" "$port" "${EXTRA_CONFIG:-}" > "$work/config.toml"
   "$BIN" serve --config "$work/config.toml" > "$work/server.log" 2>&1 &
   pid=$!
   key=""
@@ -112,6 +118,20 @@ for lang in $LANGS; do
   # Encrypted brains change an instance setting and what is on disk.
   start_server
   if ! BASE="http://127.0.0.1:$port" SETUP_KEY="$key" UI_LANG="$lang" WORK="$work" node "$HERE/encryption.js"; then
+    status=1
+    echo "-- server log (tail) --" >&2
+    tail -n 30 "$work/server.log" >&2
+  fi
+  stop_server
+
+  # Integration features are off unless the configuration turns them on.
+  # The page that frames Memex is served by the suite on another site
+  # (`localhost`, where the server is `127.0.0.1`).
+  parent_port="$(free_port)"
+  EXTRA_CONFIG="$(printf 'api_keys = true\nlogin_links = true\nframe_ancestors = ["http://localhost:%s"]\n' "$parent_port")"
+  start_server
+  EXTRA_CONFIG=""
+  if ! BASE="http://127.0.0.1:$port" SETUP_KEY="$key" UI_LANG="$lang" WORK="$work" PARENT_PORT="$parent_port" node "$HERE/integrations.js"; then
     status=1
     echo "-- server log (tail) --" >&2
     tail -n 30 "$work/server.log" >&2

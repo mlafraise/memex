@@ -277,6 +277,13 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
   height: 100dvh;
 }
 .shell.no-explorer { grid-template-columns: 44px minmax(0, 1fr) auto; }
+/* Embedded mode (?embed=1): Memex's own navigation is hidden; the tree of
+   the open brain and the page stay. */
+.embed .shell { grid-template-columns: var(--explorer-w, 232px) minmax(0, 1fr) auto; }
+.embed .shell.no-explorer { grid-template-columns: minmax(0, 1fr) auto; }
+.embed .activity, .embed .m-tabbar { display: none; }
+.embed .brain-switch { pointer-events: none; color: inherit; }
+.embed .brain-switch .icon { display: none; }
 
 .activity { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 0; min-height: 0; }
 .activity .brand { display: grid; place-items: center; width: 30px; height: 30px; margin-bottom: 6px; border-radius: 8px; }

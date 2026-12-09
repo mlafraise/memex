@@ -19,6 +19,8 @@ pub struct ApiOptions {
     pub oauth_fetch_policy: FetchPolicy,
     /// Set when this API is the local instance embedded in the desktop app.
     pub desktop: Option<DesktopMode>,
+    /// Integration features; all off by default.
+    pub integrations: crate::integrations::Integrations,
 }
 
 /// How the local instance of the desktop app differs from a server: its
@@ -41,6 +43,7 @@ impl Default for ApiOptions {
             updater: Arc::new(crate::hooks::NoUpdates),
             oauth_fetch_policy: FetchPolicy::default(),
             desktop: None,
+            integrations: Default::default(),
         }
     }
 }
@@ -52,6 +55,13 @@ pub struct Inner {
     pub updater: Arc<dyn UpdateController>,
     pub oauth_fetch_policy: FetchPolicy,
     pub desktop: Option<DesktopMode>,
+    pub integrations: crate::integrations::Integrations,
+    /// Login links created, per account that creates them.
+    pub link_limiter: RateLimiter,
+    /// Deliveries to outgoing webhooks.
+    pub outbox: crate::webhooks::Outbox,
+    /// Requests waiting on the change feed (`?wait=`).
+    pub feed_waiters: Arc<tokio::sync::Semaphore>,
     /// Failed sign-ins, per client address and per account. Its own limit
     /// only bounds the first-time setup; those of sign-ins are settings
     /// (see [`crate::admin::login_limits`]).
@@ -88,6 +98,10 @@ impl AppState {
             updater: options.updater,
             oauth_fetch_policy: options.oauth_fetch_policy,
             desktop: options.desktop,
+            integrations: options.integrations,
+            link_limiter: RateLimiter::new(120, Duration::from_secs(60)),
+            outbox: Default::default(),
+            feed_waiters: Arc::new(tokio::sync::Semaphore::new(crate::routes::brains::FEED_WAITERS)),
             login_limiter: RateLimiter::new(10, Duration::from_secs(300)),
             login_known: KnownAddresses::default(),
             signup_limiter: RateLimiter::new(20, Duration::from_secs(3600)),

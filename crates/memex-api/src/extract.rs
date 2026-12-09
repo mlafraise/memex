@@ -5,7 +5,7 @@ use crate::state::AppState;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method};
-use memex_auth::{accounts, keys, oauth};
+use memex_auth::{accounts, apikeys, keys, oauth};
 use memex_core::{Error, Principal, Role, User, Via};
 
 pub const SESSION_COOKIE: &str = "memex_session";
@@ -19,6 +19,8 @@ pub struct Caller {
     pub principal: Principal,
     /// Session token, when authenticated by a first-party session.
     pub session: Option<String>,
+    /// The API key the request was made with, if any.
+    pub key: Option<memex_store::ApiKey>,
 }
 
 impl Caller {
@@ -29,6 +31,22 @@ impl Caller {
         } else {
             Err(ApiError(Error::forbidden()))
         }
+    }
+
+    /// Accepts a first-party session, or an API key that holds `scope`.
+    /// What the account itself may do is checked by the caller, as for a
+    /// session.
+    pub fn first_party_or_key(self, scope: &str) -> Result<Caller, ApiError> {
+        match &self.key {
+            Some(key) if key.scopes.iter().any(|s| s == scope) => Ok(self),
+            Some(_) => Err(ApiError(Error::forbidden())),
+            None => self.first_party(),
+        }
+    }
+
+    /// Name of the API key acting, for the audit log.
+    pub fn key_name(&self) -> Option<&str> {
+        self.key.as_ref().map(|k| k.name.as_str())
     }
 
     pub fn admin(self) -> Result<Caller, ApiError> {
@@ -93,6 +111,29 @@ pub fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+/// The guard of [`same_origin`], as strict as the cookie needs it.
+///
+/// While the instance may be framed by other sites its session cookie is
+/// `SameSite=None`: the browser attaches it to requests made from any
+/// site, so the cookie attribute no longer stops a forged request and
+/// this check is the whole defence. A request must then *show* that it
+/// comes from our own pages: `Sec-Fetch-Site`, when the browser sends it,
+/// must say `same-origin`, and a request carrying neither that header nor
+/// an `Origin` is refused instead of being given the benefit of the doubt.
+pub fn csrf_safe(state: &AppState, headers: &HeaderMap) -> bool {
+    if !state.integrations.framed() {
+        return same_origin(state, headers);
+    }
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if site.is_some_and(|site| site != "same-origin") {
+        return false;
+    }
+    if site.is_none() && !headers.contains_key("origin") {
+        return false;
+    }
+    same_origin(state, headers)
+}
+
 /// Resolves the caller from request headers (blocking: hits the database).
 pub fn authenticate(state: &AppState, method: &Method, headers: &HeaderMap) -> Result<Caller, ApiError> {
     let store = &state.svc.store;
@@ -105,22 +146,35 @@ pub fn authenticate(state: &AppState, method: &Method, headers: &HeaderMap) -> R
             if let Some(user) = accounts::session_user(store, session)? {
                 let mut principal = accounts::first_party(&user, via);
                 principal.keys = keys::session_keys(store, session)?;
-                return Ok(Caller { user, principal, session: Some(session.to_string()) });
+                return Ok(Caller { user, principal, session: Some(session.to_string()), key: None });
+            }
+        } else if token.starts_with(apikeys::KEY_PREFIX) {
+            // Off unless the instance turned API keys on: a key made while
+            // they were on stops working when they are turned off.
+            if state.integrations.api_keys {
+                if let Some(k) = apikeys::authenticate(store, &token)? {
+                    return Ok(Caller {
+                        user: k.user,
+                        principal: k.principal,
+                        session: None,
+                        key: Some(k.key),
+                    });
+                }
             }
         } else if let Some(d) = oauth::bearer(store, &token)? {
-            return Ok(Caller { user: d.user, principal: d.principal, session: None });
+            return Ok(Caller { user: d.user, principal: d.principal, session: None, key: None });
         }
         return Err(ApiError(Error::unauthorized()));
     }
     if let Some(session) = cookie(headers, SESSION_COOKIE) {
         if let Some(user) = accounts::session_user(store, &session)? {
             let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-            if !safe && !same_origin(state, headers) {
+            if !safe && !csrf_safe(state, headers) {
                 return Err(ApiError(Error::forbidden()));
             }
             let mut principal = accounts::first_party(&user, via);
             principal.keys = keys::session_keys(store, &session)?;
-            return Ok(Caller { user, principal, session: Some(session) });
+            return Ok(Caller { user, principal, session: Some(session), key: None });
         }
     }
     Err(ApiError(Error::unauthorized()))
@@ -153,12 +207,34 @@ impl FromRequestParts<AppState> for MaybeCaller {
 }
 
 /// `Set-Cookie` value opening (or, with an empty token, closing) a session.
-pub fn session_cookie(token: &str, secure: bool) -> String {
+///
+/// `SameSite=Lax`, as always, unless the instance lists sites that may
+/// frame it (`frame_ancestors`): a frame on another site only receives a
+/// `SameSite=None; Secure` cookie. It is then also `Partitioned`: browsers
+/// that implement it keep the cookie set inside a frame apart from the
+/// one set when the instance is visited directly, so a framing site never
+/// rides the session someone opened in their own tab. Over plain HTTP
+/// (except on a loopback address, where browsers accept `Secure`) the
+/// cookie stays `Lax`, and framed sign-in does not work.
+pub fn session_cookie(state: &AppState, headers: &HeaderMap, token: &str) -> String {
     let max_age = if token.is_empty() { 0 } else { accounts::SESSION_TTL };
-    format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
-        if secure { "; Secure" } else { "" }
-    )
+    let secure = state.is_https(headers);
+    let (same_site, tail) = if state.integrations.framed() && (secure || addressed_to_loopback(headers)) {
+        ("None", "; Secure; Partitioned")
+    } else {
+        ("Lax", if secure { "; Secure" } else { "" })
+    };
+    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite={same_site}; Max-Age={max_age}{tail}")
+}
+
+/// Whether the request was addressed to a loopback name.
+fn addressed_to_loopback(headers: &HeaderMap) -> bool {
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host),
+    };
+    name == "localhost" || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Address of the TCP peer, when the server was started with connection info.

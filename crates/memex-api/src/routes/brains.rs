@@ -472,15 +472,94 @@ async fn to_sort(
     Ok(Json(json!(found)))
 }
 
+/// Requests that may wait on the change feed at once, instance-wide. One
+/// more is answered at once, as if it had not asked to wait.
+pub const FEED_WAITERS: usize = 256;
+/// The longest a request may wait on the change feed, in seconds.
+pub const FEED_MAX_WAIT: u64 = 30;
+
+#[derive(Deserialize)]
+struct ChangesQuery {
+    limit: Option<usize>,
+    /// The cursor of a previous answer: asks for what came after it,
+    /// oldest first.
+    since: Option<i64>,
+    /// With `since`: seconds to wait for a change when there is none.
+    wait: Option<u64>,
+}
+
+/// The recent changes of a brain, newest first; or, with `since`, the
+/// changes after that cursor, oldest first, with the cursor to ask from
+/// next time. `wait` holds the request until something changes (long
+/// polling). Rights are looked at again every time the list is read.
 async fn changes(
     State(state): State<AppState>,
     caller: Caller,
     Path(brain): Path<String>,
-    Query(q): Query<LimitQuery>,
+    Query(q): Query<ChangesQuery>,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let list =
-        state.run(move |svc| svc.recent_changes(&caller.principal, &brain, q.limit.unwrap_or(50))).await?;
-    Ok(Json(json!({ "changes": list, "now": memex_core::now() })))
+    let Some(since) = q.since else {
+        let list = state
+            .run(move |svc| svc.recent_changes(&caller.principal, &brain, q.limit.unwrap_or(50)))
+            .await?;
+        return Ok(Json(json!({ "changes": list, "now": memex_core::now() })));
+    };
+    let limit = q.limit.unwrap_or(500).clamp(1, 1000) as i64;
+    // Each read after the first starts from who the caller is *then*: a
+    // key revoked, a session closed or a folder taken back while the
+    // request waited must not be answered from what was true before.
+    let read = |state: &AppState, principal: Option<memex_core::Principal>| {
+        let (brain, headers, state) = (brain.clone(), headers.clone(), state.clone());
+        async move {
+            let app = state.clone();
+            state
+                .run(move |svc| {
+                    let principal = match principal {
+                        Some(known) => known,
+                        None => {
+                            crate::extract::authenticate(&app, &axum::http::Method::GET, &headers)
+                                .map_err(|e| e.0)?
+                                .principal
+                        }
+                    };
+                    svc.changes_since(&principal, &brain, since, limit)
+                })
+                .await
+        }
+    };
+    let answer = |(list, cursor): (Vec<memex_core::Change>, i64)| {
+        Json(json!({ "changes": list, "cursor": cursor, "now": memex_core::now() }))
+    };
+    let wait = q.wait.unwrap_or(0).min(FEED_MAX_WAIT);
+    // Listening starts before the first read, so that a change made
+    // between the read and the wait is not missed.
+    let mut events = state.svc.subscribe();
+    let first = read(&state, Some(caller.principal.clone())).await?;
+    if wait == 0 || !first.0.is_empty() {
+        return Ok(answer(first));
+    }
+    let Ok(_waiter) = state.feed_waiters.clone().try_acquire_owned() else { return Ok(answer(first)) };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mut latest = first;
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            // Any change, or a change of rights, is a reason to look
+            // again; what the caller may see of it is decided by the read.
+            Ok(Ok(memex_service::Event::Changed { .. } | memex_service::Event::ScopeChanged { .. }))
+            | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                // The same answers as a new request would get: a caller
+                // who lost the brain while waiting is told so.
+                latest = read(&state, None).await?;
+                if !latest.0.is_empty() {
+                    break;
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    Ok(answer(latest))
 }
 
 async fn list_grants(

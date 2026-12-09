@@ -11,6 +11,7 @@ mod schema;
 
 pub mod embeddings;
 pub mod files;
+pub mod integrations;
 pub mod keys;
 pub mod notify;
 pub mod oauth;
@@ -18,6 +19,7 @@ pub mod users;
 
 pub use embeddings::*;
 pub use files::*;
+pub use integrations::*;
 pub use keys::*;
 pub use notify::*;
 pub use oauth::*;
@@ -103,6 +105,7 @@ enum TableClass {
 /// rights. Every table must be named here or in [`RIGHTS_TABLES`] (a test
 /// checks the schema against both lists); one that is not counts as rights.
 const NEUTRAL_TABLES: &[&str] = &[
+    "webhooks",
     "files",
     "file_reads",
     "changes",
@@ -119,6 +122,15 @@ const NEUTRAL_TABLES: &[&str] = &[
     "notify_channels",
     "notify_prefs",
     "user_contacts",
+    // API keys are read at each request they authenticate, like OAuth
+    // tokens, and are refused on the event stream: no listener remembers
+    // anything about them. A login link opens a session, which `sessions`
+    // tells.
+    "api_keys",
+    "api_key_grants",
+    "invitation_origins",
+    "user_origins",
+    "login_links",
 ];
 
 #[cfg(test)]

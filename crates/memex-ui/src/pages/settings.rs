@@ -32,10 +32,12 @@ pub fn save_locale(code: &str) {
     });
 }
 
-const TABS: [(&str, &str, &str); 5] = [
+const TABS: [(&str, &str, &str); 6] = [
     ("profile", "ui-settings-profile", "user"),
     ("notifications", "ui-settings-notifications", "bell"),
     ("connected", "ui-connected-ais", "sparkle"),
+    // Only where the instance offers them.
+    ("api-keys", "ui-api-keys", "lock"),
     ("appearance", "ui-settings-appearance", "palette"),
     // Desktop and mobile app only.
     ("device", "ui-settings-device", "device"),
@@ -56,6 +58,7 @@ fn SettingsPage(tab: String, local: bool) -> impl IntoView {
         return view! { <More /> }.into_any();
     }
     let current = tab.clone();
+    let api_keys = state.me_untracked().is_some_and(|me| me.api_keys);
     // Local mode has no server to notify from; AI assistants connect to
     // the device itself.
     let body = match tab.as_str() {
@@ -63,6 +66,7 @@ fn SettingsPage(tab: String, local: bool) -> impl IntoView {
         "connected" if local => view! { <LocalAi /> }.into_any(),
         "notifications" => view! { <Notifications /> }.into_any(),
         "connected" => view! { <Connected /> }.into_any(),
+        "api-keys" if api_keys => view! { <crate::pages::apikeys::ApiKeys /> }.into_any(),
         "appearance" => view! { <Appearance /> }.into_any(),
         "device" if state.is_desktop_untracked() => view! { <Device /> }.into_any(),
         _ => view! { <Profile /> }.into_any(),
@@ -77,7 +81,7 @@ fn SettingsPage(tab: String, local: bool) -> impl IntoView {
             <div class="page-head"><h1>{tr("ui-settings")}</h1></div>
             <crate::components::ui::NeedsConnection />
             <nav class="subnav" aria-label=tr("ui-settings")>
-                {TABS.iter().filter(|t| t.0 != "device" || state.is_desktop_untracked()).filter(|t| !(local && t.0 == "notifications")).map(|(id, label, ico)| {
+                {TABS.iter().filter(|t| t.0 != "device" || state.is_desktop_untracked()).filter(|t| !(local && t.0 == "notifications")).filter(|t| t.0 != "api-keys" || api_keys).map(|(id, label, ico)| {
                     let active = current == *id || (*id == "profile" && !TABS.iter().any(|t| t.0 == current));
                     view! {
                         <a href=format!("/settings/{id}") class:active=active aria-current=active.then_some("page")>

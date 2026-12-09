@@ -142,6 +142,7 @@ invitation that was not sent by an administrator answers 409
 | POST | `/brains/{brain}/supersede` | `{path, by}` → `{meta}`. Marks a note as replaced by the note `by`; `by: null` removes the mark. |
 | GET | `/brains/{brain}/to-sort?days=&limit=` | → `{notes: [{path, size, updated_at, read_at, reads, level}], total, older_than_days, reads_recorded, now}`: notes nobody modified or read for a long time. |
 | GET | `/brains/{brain}/changes?limit=` | → `{changes, now}` recent activity |
+| GET | `/brains/{brain}/changes?since=&wait=&limit=` | → `{changes, cursor, now}`: the [change feed](integrations.md#change-feed), oldest first from a cursor; `wait` (≤ 30 s) long-polls |
 | GET | `/brains/{brain}/grants` | → `{grants: [{path, user_id, user_name, user_email, level}]}` on folders the caller owns |
 | PUT | `/brains/{brain}/grants` | `{path, user_id, level}` or `{path, email, level}` → 204. See [Sharing by e-mail](#sharing-by-e-mail). |
 | DELETE | `/brains/{brain}/grants?path=&user_id=` | → 204 |
@@ -433,6 +434,28 @@ The server sends JSON text frames:
 A change of rights or the end of the session applies to the next event: a connection never
 receives an event its session could not read at that moment, and is closed once the session
 has ended (at the next event that concerns its user, or within 25 seconds).
+
+## Integrations
+
+Off unless the configuration file turns each on; the whole set is
+explained in [integrations.md](integrations.md).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api-keys` | → `{api_keys: [{id, name, scopes, grants, created_at, last_used_at, owner_name}], enabled, scopes}`; never a secret. `?all=1` for administrators: every account's keys, without the folders of other people's |
+| POST | `/api-keys` | `{name, scopes: [...], grants: [{brain_id, path, level}]}` → the key and `key: "mx_…"`, shown once. A signed-in person only. `403 error-api-keys-disabled`, `400 error-api-key-encrypted`, `409 error-api-key-limit`, `404` for a folder the caller cannot read |
+| DELETE | `/api-keys/{id}` | revokes; `204` |
+| POST | `/login-links` | `{user, redirect?, ttl_seconds?}` → `{url, expires_at}`. Administrator, or key with `login-links:create`. `403 error-login-links-disabled`, `403 error-login-link-private`, `409 error-login-link-account`, `400 error-redirect-invalid` |
+| GET | `/webhooks` | → `{webhooks: [{id, brain_id, path, url, created_at, failures, disabled_at, last_status, last_at, api_key_id}], enabled}` |
+| POST | `/webhooks` | `{url, brain_id, path?, secret?}` → the webhook and `secret`, shown once. `403 error-webhooks-disabled`, `400 error-webhook-url`, `400 error-webhook-secret`, `400 error-webhook-encrypted`, `409 error-webhook-limit` |
+| DELETE | `/webhooks/{id}` | `204` |
+| GET | `/openapi.json`, `/docs` | the description of this API; no session needed |
+
+An API key is sent as `Authorization: Bearer mx_…`. `POST /invitations`
+accepts a key with `invitations:create`. Outside `/api/v1`:
+`GET /login-link/{token}` shows the page of a login link and
+`POST /login-link/{token}` uses it (303 to its redirect, with the session
+cookie).
 
 ## Sync
 

@@ -9,10 +9,14 @@ pub mod error;
 pub mod extract;
 pub mod hooks;
 mod hub;
+pub mod integrations;
 pub mod notifier;
+pub mod openapi;
 mod routes;
 pub mod state;
+pub mod webhooks;
 
+pub use integrations::Integrations;
 pub use state::{ApiOptions, AppState};
 
 use axum::http::{header, HeaderValue, Method};
@@ -43,6 +47,7 @@ fn mcp(state: &AppState) -> Router {
 
 /// Builds the whole application.
 pub fn app(state: AppState) -> Router {
+    webhooks::start(&state);
     let extra = mcp(&state);
     let api = Router::new()
         .merge(routes::accounts::routes())
@@ -50,8 +55,11 @@ pub fn app(state: AppState) -> Router {
         .merge(routes::admin::routes())
         .merge(routes::semantic::routes())
         .merge(routes::sync::routes())
+        .merge(routes::integrations::routes())
         .merge(routes::oauth::consent_routes())
         .route("/events", get(routes::events::events))
+        .route("/openapi.json", get(openapi::json_document))
+        .route("/docs", get(openapi::page))
         .fallback(|| async { error::ApiError(memex_core::Error::not_found("endpoint")) });
 
     // OAuth protocol endpoints are called by other origins (browser-based
@@ -67,6 +75,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .nest("/api/v1", api)
+        .merge(routes::integrations::pages())
         .fallback(routes::ui::serve)
         .with_state(state)
         .merge(protocol)
@@ -79,10 +88,9 @@ pub fn app(state: AppState) -> Router {
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
+        // `DENY` on everything, except the pages an instance lets the
+        // sites of `frame_ancestors` frame.
+        .layer(axum::middleware::from_fn(routes::ui::frame_options))
 }
 
 #[cfg(test)]

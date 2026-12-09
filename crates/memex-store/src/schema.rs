@@ -360,4 +360,74 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (brain_id, path)
     );
     "#,
+    // 9 — integrations: API keys and one-time login links
+    r#"
+    -- A key of the REST API. Only the SHA-256 of the key is kept. A key
+    -- acts as the account that created it, within its scopes and grants.
+    CREATE TABLE api_keys (
+        id           TEXT PRIMARY KEY,
+        key_hash     TEXT NOT NULL UNIQUE,
+        name         TEXT NOT NULL,
+        created_by   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        scopes       TEXT NOT NULL,
+        created_at   INTEGER NOT NULL,
+        last_used_at INTEGER
+    );
+    CREATE INDEX api_keys_owner ON api_keys(created_by);
+
+    -- The folders a key may touch, like the folders of an OAuth consent.
+    CREATE TABLE api_key_grants (
+        key_id   TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+        brain_id TEXT NOT NULL REFERENCES brains(id) ON DELETE CASCADE,
+        path     TEXT NOT NULL,
+        level    TEXT NOT NULL CHECK (level IN ('read','editor')),
+        PRIMARY KEY (key_id, brain_id, path)
+    );
+
+    -- Which API key made an invitation, and which accounts were created
+    -- from such invitations: the only accounts a key may make login links
+    -- for.
+    CREATE TABLE invitation_origins (
+        invitation_id TEXT PRIMARY KEY REFERENCES invitations(id) ON DELETE CASCADE,
+        key_id        TEXT NOT NULL
+    );
+    CREATE TABLE user_origins (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        key_id  TEXT NOT NULL
+    );
+
+    -- Links that sign one account in, once. Only the hash of the token is
+    -- kept.
+    CREATE TABLE login_links (
+        token_hash TEXT PRIMARY KEY,
+        id         TEXT NOT NULL,
+        user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        redirect   TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_at    INTEGER
+    );
+    "#,
+    // 10
+    r#"
+    -- Outgoing webhooks: where to tell that something changed under a
+    -- folder. The secret signs each delivery, so it is kept as given.
+    CREATE TABLE webhooks (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        key_id      TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+        brain_id    TEXT NOT NULL REFERENCES brains(id) ON DELETE CASCADE,
+        path        TEXT NOT NULL,
+        url         TEXT NOT NULL,
+        secret      TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        failures    INTEGER NOT NULL DEFAULT 0,
+        disabled_at INTEGER,
+        last_status TEXT,
+        last_at     INTEGER
+    );
+    CREATE INDEX webhooks_brain ON webhooks(brain_id);
+    CREATE INDEX webhooks_owner ON webhooks(user_id);
+    "#,
 ];

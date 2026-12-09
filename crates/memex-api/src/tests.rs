@@ -14,6 +14,7 @@ mod archive;
 mod encryption;
 mod events;
 mod hosted;
+mod integrations;
 mod login;
 mod semantic;
 
@@ -36,10 +37,14 @@ async fn serve_router(router: Router) -> String {
 }
 
 async fn server() -> Server {
+    server_with(ApiOptions::default()).await
+}
+
+async fn server_with(options: ApiOptions) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let svc = Arc::new(Service::open(dir.path()).unwrap());
     let key = accounts::create_admin_key(&svc.store).unwrap();
-    let state = AppState::new(svc, ApiOptions::default());
+    let state = AppState::new(svc, options);
     let url = serve_router(app(state.clone())).await;
     // What `memex serve` does when no public URL is configured.
     state.set_public_url(&url);

@@ -92,6 +92,25 @@ impl Page {
         )
     }
 
+    /// Whether another site may show this screen in a frame. Notes, the
+    /// graph, search and the sign-in form may; every screen where a click
+    /// gives something away (the consent of an AI client, the settings
+    /// with their API keys and the deletion of the account, the
+    /// administration, the pages that set a password) may not. The server
+    /// says the same in the headers of each of these pages; this is for
+    /// navigation inside the app, which loads no new page.
+    pub fn framable(&self) -> bool {
+        matches!(
+            self,
+            Page::Login
+                | Page::Root
+                | Page::Brain { .. }
+                | Page::Graph { .. }
+                | Page::GraphOfLast
+                | Page::Search
+        )
+    }
+
     fn in_shell(&self) -> bool {
         self.needs_session() && !matches!(self, Page::Consent | Page::AiRequest(_))
     }
@@ -115,6 +134,7 @@ enum Area {
 #[component]
 pub fn App() -> impl IntoView {
     i18n::init();
+    crate::embed::init();
     let state = state::init();
     crate::realtime::start_timers();
 
@@ -219,6 +239,7 @@ fn Routed() -> impl IntoView {
     let on_key = window_event_listener(ev::keydown, move |e| {
         let shortcut = (e.ctrl_key() || e.meta_key()) && !e.alt_key() && e.key().eq_ignore_ascii_case("k");
         if shortcut
+            && !crate::embed::on()
             && matches!(state.session.get_untracked(), Session::SignedIn(_))
             && page.get_untracked().in_shell()
         {
@@ -242,7 +263,10 @@ fn Routed() -> impl IntoView {
     });
     let signed_in = Memo::new(move |_| matches!(state.session.get(), Session::SignedIn(_)));
 
+    let framed = crate::embed::framed() && !util::in_shell();
+    let refused = Memo::new(move |_| framed && !page.get().framable());
     move || match area.get() {
+        _ if refused.get() => view! { <crate::embed::NotInFrame /> }.into_any(),
         Area::Login => view! { <pages::auth::Login /> }.into_any(),
         Area::SignUp => view! { <pages::auth::SignUp /> }.into_any(),
         Area::VerifyEmail(token) => view! { <pages::auth::VerifyEmail token=token /> }.into_any(),

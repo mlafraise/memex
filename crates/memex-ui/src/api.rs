@@ -249,7 +249,11 @@ pub async fn write(brain: &str, path: &str, body: JsValue, query: &str) -> Resul
         Ok(req) => req.send().await,
         Err(e) => Err(e),
     };
-    parse(check(res).await?).await
+    let written: WriteResult = parse(check(res).await?).await?;
+    if matches!(written.outcome.as_str(), "written" | "merged") {
+        crate::embed::tell("note:saved", brain, path, Some(&written.meta.hash));
+    }
+    Ok(written)
 }
 
 pub async fn write_text(brain: &str, path: &str, text: &str, query: &str) -> Result<WriteResult, ApiError> {

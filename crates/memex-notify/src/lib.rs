@@ -27,6 +27,7 @@ mod address;
 mod config;
 mod event;
 mod http;
+pub mod outgoing;
 pub mod providers;
 mod spec;
 #[cfg(test)]
