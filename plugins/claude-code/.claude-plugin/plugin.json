@@ -1,0 +1,21 @@
+{
+  "name": "memex",
+  "displayName": "Memex",
+  "description": "Memex as long-term memory: connects the Memex MCP server, recalls the user's context before answering and writes down decisions, preferences, facts and outcomes",
+  "author": {
+    "name": "Memex",
+    "url": "https://github.com/mlafraise/memex"
+  },
+  "homepage": "https://github.com/mlafraise/memex/blob/main/docs/plugins.md",
+  "repository": "https://github.com/mlafraise/memex",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "notes", "knowledge-base", "mcp"],
+  "userConfig": {
+    "mcp_url": {
+      "type": "string",
+      "title": "Memex MCP address",
+      "description": "Address of the MCP endpoint of your Memex. Keep the default for the hosted service; for your own server use https://<host>/mcp; for the desktop app in Local mode use the address shown in Settings > This device, such as http://127.0.0.1:47821/mcp.",
+      "default": "https://app.openmemex.dev/mcp"
+    }
+  }
+}

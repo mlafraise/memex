@@ -11,7 +11,10 @@ use memex_service::retrieve::{self, estimate_tokens, RetrieveOptions};
 use memex_service::{PassageSelector, Service, WriteMode, WriteOutcome};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult,
+    ServerCapabilities, ServerConfig,
+};
 use rmcp::schemars::JsonSchema;
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -22,29 +25,40 @@ use std::sync::Arc;
 /// Notes larger than this are not returned by `read_note`.
 const MAX_READ_BYTES: usize = 1024 * 1024;
 
-const INSTRUCTIONS: &str = "\
-Memex is a shared Markdown knowledge base. It is organized in \"brains\": each brain is a tree of \
-folders containing Markdown notes (Obsidian-compatible). You act on behalf of one user and only see \
-the brains and folders that user allowed for you; anything else looks as if it did not exist, and \
-some folders may be read-only.
+/// Path of the profile note of a brain: who the brain is about and how its
+/// owner wants assistants to work. An ordinary note, created by the user.
+pub(crate) const PROFILE_PATH: &str = "Profile.md";
 
-How to work with it:
-- Call `list_brains` first. Every other tool takes a `brain` argument (the brain id or its slug).
-- Paths are relative to the root of the brain and use `/` as separator, for example \
-`Clients/Martin/brief.md`. Notes end with `.md`.
-- Use `search` to find the passages that answer a question, `list_directory` to browse, `read_note` to \
-read. Open a long note cheaply: `read_note` with `outline`, then with `section`.
-- Notes link to each other with `[[wiki links]]` (`[[Note name]]` or `[[Folder/Note|label]]`). Keep and \
-add such links when you write; `get_links` shows the links and backlinks of a note.
-- Prefer `edit_note` (exact text replacement) or `append_note` over rewriting a whole note with \
-`write_note`.
-- When you do use `write_note` on an existing note, pass the `expected_hash` you got from `read_note` \
-so that you never overwrite an edit made by someone else in the meantime. On a conflict, read the \
-note again and redo your change.
-- Nothing is forgotten by deleting. When a note or a passage is outdated, use `archive_note`: it \
-stays in the brain and can be restored, but `search` and `read_note` leave it out unless you pass \
-`include_archived`. When a newer note replaces an old one, pass `superseded_by`.
-- Every change you make is recorded in the history under the user's name and yours.";
+/// Sent to every client in the `initialize` result, and paid for in tokens in
+/// every conversation: keep it short.
+const INSTRUCTIONS: &str = "\
+Memex is the user's long-term memory: Markdown notes in \"brains\" (folder trees), limited to what \
+the user shared with you.
+
+Recall: before answering anything that may depend on the user's context, projects or past decisions, \
+call `list_brains`, read each `profile` note it lists (who the user is, their preferences), then \
+`search` the relevant brain.
+
+Remember: when a decision, preference, fact or outcome is worth keeping, save it in the brain and \
+folder where it belongs. Search first and update the existing note (`edit_note`, `append_note`) \
+rather than creating a duplicate. Link related notes with [[wiki links]].
+
+Outdated notes: use `archive_note`, with `superseded_by` when a newer note replaces it, rather than \
+deleting.
+
+Some folders may be read-only: if a write is refused, tell the user instead of retrying.";
+
+/// The same for a connection approved without write access.
+const READ_ONLY_INSTRUCTIONS: &str = "\
+Memex is the user's long-term memory: Markdown notes in \"brains\" (folder trees), limited to what \
+the user shared with you.
+
+Recall: before answering anything that may depend on the user's context, projects or past decisions, \
+call `list_brains`, read each `profile` note it lists (who the user is, their preferences), then \
+`search` the relevant brain.
+
+This connection is read-only: do not call the writing tools. When something is worth remembering, \
+tell the user so that they can save it.";
 
 /// Why a tool call failed, as reported to the model.
 enum Failure {
@@ -84,12 +98,7 @@ impl MemexServer {
     where
         F: FnOnce(&Service, &Principal) -> Result<Value, Failure> + Send + 'static,
     {
-        // The auth middleware stored the principal in the HTTP request
-        // extensions; rmcp hands the request parts over to the handler.
-        let principal = context
-            .extensions
-            .get::<Parts>()
-            .and_then(|parts| parts.extensions.get::<Principal>())
+        let principal = principal(context)
             .cloned()
             .ok_or_else(|| ErrorData::invalid_request("unauthenticated request", None))?;
         let service = self.service.clone();
@@ -101,6 +110,12 @@ impl MemexServer {
             Err(failure) => CallToolResult::error(vec![ContentBlock::text(describe(failure))]),
         })
     }
+}
+
+/// The caller of a request. The auth middleware stored it in the HTTP request
+/// extensions; rmcp hands the request parts over to the handler.
+fn principal(context: &RequestContext<RoleServer>) -> Option<&Principal> {
+    context.extensions.get::<Parts>().and_then(|parts| parts.extensions.get::<Principal>())
 }
 
 /// Text shown to the model for a failed call.
@@ -300,7 +315,7 @@ struct RecentChangesParams {
 #[tool_router]
 impl MemexServer {
     #[tool(
-        description = "List the brains (shared Markdown knowledge bases) you can access, with their id, slug, name, your permission level on the brain root (none, read, editor or owner; with `none` only some folders are visible) and the number of files you can read. Call this first.",
+        description = "List the brains (shared Markdown knowledge bases) you can access, with their id, slug, name, your permission level on the brain root (none, read, editor or owner; with `none` only some folders are visible) and the number of files you can read. `profile` is the path of the brain's profile note, when it has one you can read: read it before working in the brain. Call this first.",
         annotations(
             title = "List brains",
             read_only_hint = true,
@@ -315,13 +330,19 @@ impl MemexServer {
                 .list_brains(p)?
                 .into_iter()
                 .map(|b| {
-                    json!({
+                    let mut brain = json!({
                         "id": b.brain.id,
                         "slug": b.brain.slug,
                         "name": b.brain.name,
                         "level": b.level.as_str(),
                         "file_count": b.file_count,
-                    })
+                    });
+                    // Listed only when the note exists and the caller may
+                    // read it: `stat` answers "not found" otherwise.
+                    if b.locked.is_none() && service.stat(p, &b.brain.id, PROFILE_PATH).is_ok() {
+                        brain["profile"] = json!(PROFILE_PATH);
+                    }
+                    brain
                 })
                 .collect();
             Ok(json!({ "brains": brains }))
@@ -931,6 +952,22 @@ impl ServerHandler for MemexServer {
             .with_server_info(Implementation::new("memex", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
     }
+
+    /// The endpoint is stateless and every request carries its token, so the
+    /// rights of the connection are known here: one that cannot write is not
+    /// told to.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        if principal(&context).is_some_and(|p| !p.can_write) {
+            result.instructions = Some(READ_ONLY_INSTRUCTIONS.to_string());
+        }
+        Ok(result)
+    }
 }
 
 // ----- helpers ---------------------------------------------------------
@@ -1002,6 +1039,19 @@ mod tests {
         assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(iso8601(1_796_169_599), "2026-12-01T23:59:59Z");
         assert_eq!(iso8601(-1), "1969-12-31T23:59:59Z");
+    }
+
+    /// docs/mcp.md quotes the instructions in full.
+    #[test]
+    fn the_documentation_quotes_the_instructions() {
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let docs = words(include_str!("../../../docs/mcp.md"));
+        assert!(docs.contains(&words(INSTRUCTIONS)), "docs/mcp.md does not quote INSTRUCTIONS");
+        let ending = READ_ONLY_INSTRUCTIONS.rsplit("\n\n").next().unwrap();
+        assert!(docs.contains(&words(ending)), "docs/mcp.md does not quote READ_ONLY_INSTRUCTIONS");
+        // The two texts start the same way.
+        let shared = READ_ONLY_INSTRUCTIONS.strip_suffix(ending).unwrap();
+        assert!(INSTRUCTIONS.starts_with(shared));
     }
 
     #[test]

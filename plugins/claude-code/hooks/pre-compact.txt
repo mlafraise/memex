@@ -1,0 +1,1 @@
+If the Memex tools were available in this conversation, end the summary with a short list titled "Not yet saved to Memex": the decisions, preferences, facts and outcomes of this conversation that were not written to Memex, one line each. Leave the list out when there is nothing to list.

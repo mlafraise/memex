@@ -1,0 +1,21 @@
+# Memex MCP server for Codex. Copy ONE of the three blocks below into
+# ~/.codex/config.toml (or into .codex/config.toml of a trusted project),
+# then sign in:
+#
+#     codex mcp login memex
+#
+# Codex opens the Memex consent screen in your browser; you choose there what
+# Codex may read and edit. No token is written in this file.
+
+# 1. The hosted service.
+[mcp_servers.memex]
+url = "https://app.openmemex.dev/mcp"
+
+# 2. Your own server: replace the host, keep /mcp, no trailing slash.
+# [mcp_servers.memex]
+# url = "https://memex.example.com/mcp"
+
+# 3. The desktop app in Local mode, on this computer: turn on "AI assistants"
+#    in Settings > This device and copy the address shown there.
+# [mcp_servers.memex]
+# url = "http://127.0.0.1:47821/mcp"

@@ -1,0 +1,1 @@
+This conversation was just compacted. If the summary has a list titled "Not yet saved to Memex", show it to the user and offer to save it to Memex; save only what they agree to.

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "memex",
+  "description": "Skills that make Codex use Memex as long-term memory: recall the user's context before answering, write down decisions, preferences, facts and outcomes. The Memex MCP server is configured separately in config.toml.",
+  "author": {
+    "name": "Memex",
+    "url": "https://github.com/mlafraise/memex"
+  },
+  "homepage": "https://github.com/mlafraise/memex/blob/main/docs/plugins.md",
+  "repository": "https://github.com/mlafraise/memex",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "notes", "knowledge-base", "mcp"]
+}

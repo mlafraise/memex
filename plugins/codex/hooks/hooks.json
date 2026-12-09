@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat \"${CODEX_HOME:-$HOME/.codex}/memex/session-start.txt\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

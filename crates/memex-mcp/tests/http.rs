@@ -259,11 +259,22 @@ async fn protocol_basics_are_stateless_json() {
     assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(result["capabilities"]["tools"].is_object(), "{result}");
     let instructions = result["instructions"].as_str().unwrap();
-    for word in
-        ["list_brains", "[[wiki links]]", "edit_note", "append_note", "expected_hash", "`search`", "outline"]
-    {
+    for word in [
+        "long-term memory",
+        "list_brains",
+        "`profile`",
+        "`search`",
+        "edit_note",
+        "append_note",
+        "[[wiki links]]",
+        "archive_note",
+        "superseded_by",
+        "read-only",
+    ] {
         assert!(instructions.contains(word), "instructions do not mention {word}");
     }
+    // Paid for in every conversation: about 200 tokens, at four characters a token.
+    assert!(instructions.len() <= 900, "instructions grew to {} bytes", instructions.len());
 
     let reply = e.post_raw(Some(ADMIN), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
     assert!(reply.status == 202 || reply.status == 200, "{}", reply.status);
@@ -403,6 +414,59 @@ async fn mounting_and_trailing_slash() {
         let reply = e.send(post(&e, suffix)).await;
         assert_eq!(reply.text, "outer fallback", "{suffix:?}");
     }
+}
+
+#[tokio::test]
+async fn a_read_only_connection_is_not_told_to_write() {
+    let e = env().await;
+    let instructions = |reply: Reply| reply.json()["result"]["instructions"].as_str().unwrap().to_string();
+
+    let read_only = instructions(e.post_raw(Some(NO_WRITE), INITIALIZE).await);
+    for word in ["long-term memory", "list_brains", "`profile`", "`search`", "read-only"] {
+        assert!(read_only.contains(word), "read-only instructions do not mention {word}");
+    }
+    for tool in ["write_note", "edit_note", "append_note", "archive_note", "create_brain", "delete_path"] {
+        assert!(!read_only.contains(tool), "read-only instructions mention {tool}");
+    }
+    assert!(read_only.len() <= 900, "{}", read_only.len());
+
+    // Write access limited to some folders is still write access: the
+    // instructions say a write can be refused.
+    let writer = instructions(e.post_raw(Some(ADMIN), INITIALIZE).await);
+    assert_ne!(writer, read_only);
+    assert_eq!(instructions(e.post_raw(Some(CLIENTS_RO), INITIALIZE).await), writer);
+}
+
+#[tokio::test]
+async fn list_brains_points_to_the_profile_note() {
+    let e = env().await;
+    let profile = |brains: Value| brains["brains"][0]["profile"].clone();
+
+    // No profile note: nothing is listed, and listing does not create one.
+    assert_eq!(profile(e.call(ADMIN, "list_brains", json!({})).await.ok()), Value::Null);
+    assert!(e.service.stat(&e.admin, &e.brain.id, "Profile.md").is_err());
+
+    // A note elsewhere, or under another name, is not the profile.
+    for path in ["Clients/Profile.md", "profile.txt"] {
+        e.service.write(&e.admin, &e.brain.id, path, b"x".to_vec(), WriteMode::Overwrite).unwrap();
+    }
+    assert_eq!(profile(e.call(ADMIN, "list_brains", json!({})).await.ok()), Value::Null);
+
+    let text = "# Profile\n\nAlice runs an agency. Answer in French.\n";
+    e.service
+        .write(&e.admin, &e.brain.id, "Profile.md", text.as_bytes().to_vec(), WriteMode::Overwrite)
+        .unwrap();
+    for token in [ADMIN, NO_WRITE] {
+        let brains = e.call(token, "list_brains", json!({})).await.ok();
+        assert_eq!(profile(brains), "Profile.md", "{token}");
+        let note = e.call(token, "read_note", json!({ "brain": e.brain(), "path": "Profile.md" })).await.ok();
+        assert_eq!(note["content"], text);
+    }
+
+    // A client that was only given a folder does not learn that the note exists.
+    let brains = e.call(CLIENTS_RO, "list_brains", json!({})).await.ok();
+    assert_eq!(profile(brains.clone()), Value::Null, "{brains}");
+    e.call(CLIENTS_RO, "read_note", json!({ "brain": e.brain(), "path": "Profile.md" })).await.err();
 }
 
 #[tokio::test]

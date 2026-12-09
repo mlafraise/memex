@@ -94,6 +94,10 @@ pub fn file_kind(path: &str) -> FileKind {
     }
 }
 
+/// The profile note of a brain: who it is about and how its owner wants
+/// assistants to work. Connected assistants are pointed to it (docs/mcp.md).
+pub const PROFILE_NOTE: &str = "Profile.md";
+
 pub fn is_markdown(path: &str) -> bool {
     file_kind(path) == FileKind::Markdown
 }

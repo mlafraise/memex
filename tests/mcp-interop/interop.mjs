@@ -59,6 +59,8 @@ const { brain } = await api("POST", "/brains", { name: "Agency" });
 await api("PUT", `/brains/${brain.id}/files/Clients/brief.md`, "# Brief\n\nSee [[contract]].\n", true);
 await api("PUT", `/brains/${brain.id}/files/Clients/contract.md`, "# Contract\n\nSigned.\n", true);
 await api("PUT", `/brains/${brain.id}/files/Finance/budget.md`, "# Budget\n\nconfidential-figure\n", true);
+// The profile note is at the root of the brain, outside the folder shared below.
+await api("PUT", `/brains/${brain.id}/files/Profile.md`, "# Profile\n\nAda runs an agency.\n", true);
 
 // ----- the OAuth provider an MCP host implements --------------------------
 let consentRestrictions = [{ brain_id: brain.id, path: "Clients", level: "editor" }];
@@ -148,6 +150,9 @@ step("discovery, dynamic registration, PKCE authorization and token exchange");
 
 assert.equal(client.getServerVersion().name, "memex");
 assert.match(client.getInstructions() ?? "", /brain/i);
+// The server presents itself as the user's memory, to any client, and says how to write.
+for (const word of [/long-term memory/, /list_brains/, /`profile`/, /`search`/, /archive_note/])
+  assert.match(client.getInstructions(), word);
 const { tools } = await client.listTools();
 assert.deepEqual(
   tools.map((t) => t.name).sort(),
@@ -160,6 +165,7 @@ step("initialize and tools/list");
 const call = (name, args) => client.callTool({ name, arguments: args });
 let r = await call("list_brains", {});
 assert.match(text(r), /Agency/);
+assert.equal((r.structuredContent ?? JSON.parse(text(r))).brains[0].profile, undefined, "a profile note outside the consent is not announced");
 r = await call("list_directory", { brain: brain.slug, recursive: true });
 assert.match(text(r), /Clients\/brief\.md/);
 assert.doesNotMatch(text(r), /Finance/, "folders outside the consent must be invisible");

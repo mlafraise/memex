@@ -27,6 +27,8 @@ enum Action {
     SignOut,
     /// Desktop app: show another space.
     Space(String),
+    /// Create the profile note of the open brain, then open it.
+    CreateProfile,
 }
 
 #[derive(Clone, PartialEq)]
@@ -70,6 +72,13 @@ fn commands(state: AppState) -> Vec<Item> {
                 t("ui-history-open"),
                 Action::Go(crate::pages::history::history_url(&slug, &active, None, None)),
             ));
+        }
+        // The profile note is what connected assistants read first. It is
+        // only ever created from here, when the user asks for it.
+        if state.entry_untracked(paths::PROFILE_NOTE).is_some() {
+            out.push(command("user", t("ui-profile-open"), Action::Go(url_for(&slug, paths::PROFILE_NOTE))));
+        } else if state.dir_level_untracked("").can_write() {
+            out.push(command("user", t("ui-profile-create"), Action::CreateProfile));
         }
         out.push(command("graph", t("ui-open-graph"), Action::Go(format!("{}/graph", url_for(&slug, "")))));
         out.push(command("search", t("ui-open-search"), Action::Go("/search".into())));
@@ -169,6 +178,22 @@ fn run(state: AppState, action: Action) {
         Action::Explorer => state.toggle_explorer(),
         Action::SignOut => state.sign_out(),
         Action::Space(id) => crate::components::spaces::switch_space(id, "/"),
+        Action::CreateProfile => spawn_local(create_profile(state)),
+    }
+}
+
+/// Writes the profile note of the open brain with a starting text, and opens
+/// it for editing. A note that appeared in the meantime is left as it is.
+async fn create_profile(state: AppState) {
+    let slug = state.slug.get_untracked();
+    let text = format!("# {}\n\n{}\n", t("ui-profile-note-title"), t("ui-profile-note-hint"));
+    match api::write_text(&slug, paths::PROFILE_NOTE, &text, "mode=create").await {
+        Ok(_) => {
+            state.set_edit_mode(true);
+            state.load_tree().await;
+            nav(&url_for(&slug, paths::PROFILE_NOTE));
+        }
+        Err(e) => state.error_text(e.text()),
     }
 }
 

@@ -91,12 +91,25 @@ The MCP endpoint is `https://<your-instance>/mcp`.
   ```
 - **Cursor**: add `{"mcpServers": {"memex": {"url": "https://<your-instance>/mcp"}}}`
   to `mcp.json`.
+- **Codex**: add `[mcp_servers.memex]` with `url = "https://<your-instance>/mcp"`
+  to `~/.codex/config.toml`, then `codex mcp login memex`.
 
 The client opens Memex's consent screen. You choose the folders it may read
 or write, and it gets tools to list, read, search, write, edit, move and
 link notes. Revoke it any time under *Settings → Connected AIs*.
 
-Details: [docs/mcp.md](docs/mcp.md).
+Memex presents itself to the assistant as your long-term memory: it is
+told to look things up before answering and to write down what deserves to
+be remembered, without you asking each time. Claude Code and Codex get more
+with a plugin (commands, a reminder at the start of each session). In
+Claude Code:
+
+```text
+/plugin marketplace add mlafraise/memex
+/plugin install memex@memex
+```
+
+Details: [docs/mcp.md](docs/mcp.md) · [plugins for Claude Code and Codex](docs/plugins.md).
 
 ## How it works
 
@@ -149,7 +162,7 @@ models/<id>/        embedding model of semantic search, when enabled
 ## Documentation
 
 - [Installation](docs/install.md) · [Backups](docs/backup.md) · [Updates](docs/updates.md)
-- [Connecting AIs over MCP](docs/mcp.md)
+- [Connecting AIs over MCP](docs/mcp.md) · [Plugins for Claude Code and Codex](docs/plugins.md)
 - [Notifications](docs/notifications.md)
 - [Hosting for other people](docs/hosting.md): open sign-ups, quotas, privacy
 - [Semantic search](docs/semantic-search.md)

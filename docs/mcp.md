@@ -46,6 +46,24 @@ claude mcp add --transport http memex https://<host>/mcp
 Then run `/mcp` inside Claude Code and choose **Authenticate** to go through the consent
 screen.
 
+The [Memex plugin for Claude Code](plugins.md#claude-code) does this for you and adds a
+skill, three commands and reminders at the start of a session.
+
+### Codex
+
+Add the server to `~/.codex/config.toml`, then sign in:
+
+```toml
+[mcp_servers.memex]
+url = "https://<host>/mcp"
+```
+
+```sh
+codex mcp login memex
+```
+
+[plugins.md](plugins.md#codex) has the skills and the optional pieces that go with it.
+
 ### Cursor
 
 Add the server to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project):
@@ -88,6 +106,85 @@ For an assistant that does not run on the computer (claude.ai, another
 machine), open a tunnel in the same panel and give the public address it
 shows instead. A temporary address changes every time the tunnel starts.
 
+## Memex as the assistant's memory
+
+An assistant that is only given tools uses them when asked to. For Memex to work as a
+memory, the assistant has to consult it and write to it without being told each time. Two
+things make that happen in every MCP client, with nothing to install: the instructions the
+server sends, and the profile note. The [plugins](plugins.md) for Claude Code and Codex add
+commands and reminders on top.
+
+### What the server tells the assistant
+
+The answer to `initialize` carries `instructions`, which MCP clients add to the context of
+the conversation. They are paid for in tokens in every conversation, so they are short
+(about 180 tokens, measured with the `o200k_base` and `cl100k_base` tokenizers; other
+models count differently). This is the whole text:
+
+```text
+Memex is the user's long-term memory: Markdown notes in "brains" (folder trees), limited to
+what the user shared with you.
+
+Recall: before answering anything that may depend on the user's context, projects or past
+decisions, call `list_brains`, read each `profile` note it lists (who the user is, their
+preferences), then `search` the relevant brain.
+
+Remember: when a decision, preference, fact or outcome is worth keeping, save it in the
+brain and folder where it belongs. Search first and update the existing note (`edit_note`,
+`append_note`) rather than creating a duplicate. Link related notes with [[wiki links]].
+
+Outdated notes: use `archive_note`, with `superseded_by` when a newer note replaces it,
+rather than deleting.
+
+Some folders may be read-only: if a write is refused, tell the user instead of retrying.
+```
+
+A connection approved without write access gets a shorter text (about 110 tokens): the
+first two paragraphs, then
+
+```text
+This connection is read-only: do not call the writing tools. When something is worth
+remembering, tell the user so that they can save it.
+```
+
+The server knows which one to send because the endpoint is stateless: the `initialize`
+request carries the access token like every other request. The instructions change nothing
+to what a connection may do: [permissions](#permissions) are enforced by the tools, whatever
+the assistant was told.
+
+What a client does with `instructions` is up to the client: the protocol lets it pass them
+to the model, and does not oblige it to. Claude Code does. A client that ignores them still
+sees the `profile` of each brain in `list_brains` and the descriptions of the tools, and can
+be given the same guidance once in its own instruction file (see the snippet for Codex in
+[plugins.md](plugins.md#codex)). There is no setting to turn the instructions off.
+
+How to use each tool (paths, `expected_hash`, reading a long note by `outline` then
+`section`) is in the descriptions of the tools, which the client sends to the model anyway.
+
+### The profile note
+
+The profile note of a brain is the note **`Profile.md` at the root of that brain**. It says
+who the brain is about and how its owner wants assistants to work: who you are, what you
+work on, the language and tone you want, what never to do. In a brain shared by a team it
+describes the team or the project.
+
+- It is an ordinary note: you write it, it is synced, versioned and shared like any other,
+  and it opens in Obsidian.
+- `list_brains` returns `"profile": "Profile.md"` for each brain that has one **and** whose
+  profile the connection may read. Nothing else is added to the conversation: the assistant
+  reads the note with `read_note` when it starts working with the brain.
+- It follows the rights chosen on the consent screen. A connection that was only given
+  `Clients/` does not learn that the note exists. To let an assistant read the profile but
+  not the rest, share `Profile.md` alone.
+- Memex never creates it for you, and neither does an assistant unless you ask. In the web
+  interface, open the command palette (Ctrl/Cmd+K) and choose **Create the profile note**;
+  once it exists the same place offers **Open the profile note**.
+
+It is one note per brain, at a fixed path, rather than a setting of the account or a brain
+set apart for it, because rights in Memex are attached to brains and folders: the note is
+shared, hidden and revoked by what already exists, and what an assistant learns about you
+is exactly what you put in a brain you opened to it. The name is case-sensitive.
+
 ## Tools
 
 Every tool except `list_brains` and `create_brain` takes a `brain` argument: the brain id or its slug. Paths
@@ -95,7 +192,7 @@ are relative to the root of the brain and use `/` (for example `Clients/Martin/b
 
 | Tool | What it does |
 |---|---|
-| `list_brains` | Brains the AI can access: id, slug, name, its permission level, number of readable files. |
+| `list_brains` | Brains the AI can access: id, slug, name, its permission level, number of readable files, and `profile`, the path of the brain's [profile note](#the-profile-note) when it has one the AI may read. |
 | `create_brain` | Creates a new, empty brain (`name`) owned by the user, and opens it to the AI with read and write access. Refused unless the user ticked **Can create new brains** on the consent screen. |
 | `list_directory` | Folders and files under a folder (`path`, default: the root; `recursive`, default: false), with size, hash, last change and level. Archived notes are marked `archived`. |
 | `read_note` | Text of a note with its content hash, last modification time and author. With `outline: true`: only its headings (`level`, `heading`, estimated `tokens` of the section) and the estimated `tokens` of the whole note. With `section`: only the text under that heading, sub-sections included. Archived passages are left out and counted (`archived_passages`) unless `include_archived` is set; `archived` and `superseded_by` say when the note itself is outdated. |

@@ -1,0 +1,16 @@
+{
+  "name": "memex",
+  "description": "Memex as the long-term memory of Claude Code",
+  "owner": {
+    "name": "Memex",
+    "url": "https://github.com/mlafraise/memex"
+  },
+  "plugins": [
+    {
+      "name": "memex",
+      "source": "./plugins/claude-code",
+      "description": "Connects Memex over MCP and teaches Claude to recall from it and to write down what deserves to be remembered",
+      "category": "productivity"
+    }
+  ]
+}

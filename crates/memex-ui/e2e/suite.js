@@ -23,6 +23,7 @@ const T = {
     other: 'Français', otherSettings: 'Réglages', wrongPassword: 'Wrong e-mail or password', inText: 'In the text',
     restore: 'Restore this version', forbidden: 'You do not have permission', returnTo: 'Return to',
     once: 'only shown once', active: 'active', deleteUnavailable: 'not available on this server',
+    profileCreate: 'Create the profile note', profileOpen: 'Open the profile note', profileHint: 'Connected assistants read this note first',
   },
   fr: {
     setupNoKey: 'affiché par l’installeur', noBrain: 'Pas encore de brain', newBrain: 'Nouveau brain', synced: 'Synchronisé',
@@ -34,6 +35,7 @@ const T = {
     other: 'English', otherSettings: 'Settings', wrongPassword: 'E-mail ou mot de passe incorrect', inText: 'Dans le texte',
     restore: 'Restaurer cette version', forbidden: 'pas la permission', returnTo: 'Retourner sur',
     once: 'affiché qu’une seule fois', active: 'actif', deleteUnavailable: 'pas disponible sur ce serveur',
+    profileCreate: 'Créer la note de profil', profileOpen: 'Ouvrir la note de profil', profileHint: 'Les assistants connectés lisent cette note en premier',
   },
 }[LANG];
 
@@ -293,6 +295,33 @@ const { test, watch, newContext, api, row, menuItem, contextMenu, saved, mode, s
       await admin.locator('.search-page .empty').waitFor();
       assert((await admin.locator('[data-action=try-semantic]').count()) === 0, 'no hint towards a mode that does not exist');
     }
+  });
+
+  await test('profile note: created on request from the palette, then opened from it', async () => {
+    const has = async () => (await A.get(`/brains/${SLUG}/tree`)).entries.some((e) => e.path === 'Profile.md');
+    assert(!(await has()), 'nothing creates the profile note on its own');
+    await admin.goto(`${BASE}/b/${SLUG}`);
+    await row(admin, 'Clients').waitFor();
+    await admin.locator('.cmd-btn').click();
+    await admin.locator('.palette-input input').fill('>profil');
+    await admin.locator('.palette-item .label', { hasText: T.profileCreate }).waitFor();
+    assert((await admin.locator('.palette-item .label', { hasText: T.profileOpen }).count()) === 0, 'no note to open yet');
+    await admin.locator('.palette-item .label', { hasText: T.profileCreate }).click();
+    await admin.waitForURL('**/Profile.md');
+    await eventually(has, 'the note exists');
+    assert((await A.read(SLUG, 'Profile.md')).includes(T.profileHint), 'it starts with a line saying what it is for');
+    // Now that it exists, the palette opens it and no longer offers to create it.
+    await admin.goto(`${BASE}/b/${SLUG}`);
+    await row(admin, 'Profile.md').waitFor();
+    await admin.locator('.cmd-btn').click();
+    await admin.locator('.palette-input input').fill('>profil');
+    await admin.locator('.palette-item .label', { hasText: T.profileOpen }).waitFor();
+    assert((await admin.locator('.palette-item .label', { hasText: T.profileCreate }).count()) === 0, 'not offered twice');
+    await admin.locator('.palette-item .label', { hasText: T.profileOpen }).click();
+    await admin.waitForURL('**/Profile.md');
+    // The other tests count and list the notes of this brain.
+    await A.del(`/brains/${SLUG}/files/${enc('Profile.md')}`);
+    await eventually(async () => (await row(admin, 'Profile.md').count()) === 0, 'the note is gone from the tree');
   });
 
   await test('search in a folder: from the menu of a folder, a removable chip, kept in the address', async () => {
