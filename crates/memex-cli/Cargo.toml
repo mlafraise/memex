@@ -53,6 +53,6 @@ url.workspace = true
 
 [dev-dependencies]
 memex-embed = { workspace = true, features = ["test-util"] }
-minisign = "0.7"
+minisign = "0.10"
 sha2.workspace = true
 hex.workspace = true
