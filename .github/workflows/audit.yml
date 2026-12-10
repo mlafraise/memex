@@ -31,7 +31,7 @@ jobs:
           - crates/memex-ui/Cargo.lock
           - apps/desktop/src-tauri/Cargo.lock
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env:
           # The repository uses SHA-256 object ids; checkout's `git init` defaults to SHA-1.
           GIT_DEFAULT_HASH: sha256
