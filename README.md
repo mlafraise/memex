@@ -1,14 +1,24 @@
 # Memex
 
-**A self-hosted shared brain for humans and their AIs.**
+**The long-term memory of your AI assistants, shared with you and your team.**
 
-Open source under the [Apache License 2.0](#license).
+Open source under the [Apache License 2.0](#license). Self-hosted.
 
-Memex is a server that hosts *brains*: folders of Markdown notes, compatible
-with Obsidian. People work in them from the web app; AI assistants (Claude,
-Cursor, anything that speaks MCP) connect to the same notes and act on behalf
-of a user, with exactly that user's rights — never more.
+An AI assistant forgets you when the conversation ends, and again when you
+switch to another one. Memex is where they remember: every assistant you
+connect (Claude, Cursor, anything that speaks MCP) recalls from it before
+answering and writes down what is worth keeping, so the next conversation,
+the next assistant and the next teammate pick up where the last one stopped.
 
+That memory is not a black box. It is made of *brains*: folders of Markdown
+notes, compatible with Obsidian, that people read and correct from the web
+and desktop apps. An assistant acts on behalf of a user, with exactly that
+user's rights — never more.
+
+- **The assistant's memory, not one more tool.** The server tells a
+  connected AI to recall before answering and to write down what is worth
+  keeping; a `Profile.md` note says who you are. Plugins for Claude Code and
+  Codex set it all up.
 - **One binary.** API, web UI, MCP server, OAuth 2.1 authorization server and
   sync engine in a single Rust executable with an embedded SQLite database.
 - **Your files stay files.** A brain is a plain folder of `.md` files on your
@@ -25,10 +35,6 @@ of a user, with exactly that user's rights — never more.
   say which note replaces it: outdated content leaves search and what AIs
   read, and stays in the file, restorable. Nothing is archived or deleted
   automatically. Search can be limited to a folder.
-- **The assistant's memory, not one more tool.** The server tells a
-  connected AI to recall before answering and to write down what is worth
-  keeping; a `Profile.md` note says who you are. Plugins for Claude Code and
-  Codex set it all up.
 - **Made to be embedded.** Scoped API keys, one-time login links, framing by
   the sites you list, an embedded mode, a change feed, signed webhooks and
   an OpenAPI description. All off until you turn them on.
