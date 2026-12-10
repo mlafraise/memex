@@ -112,7 +112,7 @@ nothing leaves the device.
 | Edits made with other tools | Picked up within seconds (a file watcher, plus a check at startup and every minute), so Obsidian or any editor can work in the same folders. Only the folders of brains created in the app are followed: a folder added by hand next to them is not a brain. A file whose name Memex does not allow (`:`, `?`, `*`, `NUL.md`…: see [security](security.md#names-from-before-the-rule)) stays in the folder, untouched, and is not shown until it is renamed. |
 | History | Recorded as on a server, in the app data folder of the device. It is not part of the notes folder and is not carried over when you connect to a server. |
 | Search, links, graph, export | Work as usual, offline. |
-| Archiving, "replaced by", notes to sort | Work as on a server, offline: the state is in the Markdown files, so another editor sees it too. Which notes were opened is remembered on the device only. |
+| Archiving, pinning, "replaced by", notes to sort | Work as on a server, offline: the state is in the Markdown files, so another editor sees it too. Which notes were opened is remembered on the device only. |
 | Sharing, members, invitations, other devices | Not available: there is nobody to reach. The interface does not offer them. |
 | AI assistants | On a computer: those running on the device, once AI access is turned on; from elsewhere only through a tunnel you open (see below). |
 | Notifications, password, account deletion | Not available: there is no account. |

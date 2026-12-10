@@ -60,6 +60,43 @@ fn superseded_by_is_written_as_a_wiki_link() {
 }
 
 #[test]
+fn a_pin_is_a_key_set_and_removed_like_the_others() {
+    let note = "# Title\n\nBody\n";
+    let pinned = set_pinned(note, true);
+    assert_eq!(pinned, "---\npinned: true\n---\n# Title\n\nBody\n");
+    let state = note_state(&pinned);
+    assert!(state.pinned && !state.archived && !state.shelved());
+    assert_eq!(set_pinned(&pinned, true), pinned);
+    assert_eq!(set_pinned(&pinned, false), note);
+    assert_eq!(set_pinned(note, false), note);
+    let crlf = set_pinned("Body\r\n", true);
+    assert_eq!(crlf, "---\r\npinned: true\r\n---\r\nBody\r\n");
+    assert_eq!(set_pinned(&crlf, false), "Body\r\n");
+}
+
+#[test]
+fn a_pin_lives_beside_other_properties() {
+    let note = "---\ntags: [a, b]\naliases:\n  - x\n---\nBody\n";
+    let pinned = set_pinned(note, true);
+    assert_eq!(pinned, "---\ntags: [a, b]\naliases:\n  - x\npinned: true\n---\nBody\n");
+    assert_eq!(set_pinned(&pinned, false), note);
+    // Each key is read and written on its own.
+    let both = set_archived(&pinned, true);
+    assert_eq!(note_state(&both), NoteState { archived: true, superseded_by: None, pinned: true });
+    assert_eq!(set_archived(&both, false), pinned);
+    assert!(note_state(&set_pinned(&both, false)).archived);
+    let off = "---\npinned: no\ntags: [a]\n---\nBody\n";
+    assert!(!note_state(off).pinned);
+    assert_eq!(set_pinned(off, true), "---\npinned: true\ntags: [a]\n---\nBody\n");
+    // Top-level keys only, in every usual spelling of true.
+    assert!(note_state("---\npinned: Yes\n---\n").pinned);
+    assert!(note_state("---\r\npinned: \"true\"\r\n---\r\nBody").pinned);
+    assert!(!note_state("---\npinned_at: true\n---\n").pinned);
+    assert!(!note_state("---\nmeta:\n  pinned: true\n---\n").pinned);
+    assert!(!note_state("pinned: true\n").pinned);
+}
+
+#[test]
 fn link_values_are_read_in_every_usual_spelling() {
     assert_eq!(wiki_target("\"[[A/B|label]]\"").as_deref(), Some("A/B"));
     assert_eq!(wiki_target("[[B#Heading]]").as_deref(), Some("B"));

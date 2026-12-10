@@ -33,7 +33,7 @@ const REBUILD_MARK: &str = "memex.rebuild";
 
 /// Name of the registered analyzer. Bump the suffix whenever the analysis
 /// chain or the schema changes: the schema mismatch triggers a rebuild.
-const TOKENIZER: &str = "memex_fold_v3";
+const TOKENIZER: &str = "memex_fold_v4";
 /// Indexed (and stored) body is capped to keep huge files from bloating the
 /// index, and the time spent on one note bounded: beyond its first megabyte
 /// a note is stored and synced, not searched. Links are read from the same
@@ -129,6 +129,8 @@ const SCOPE_LIVE: &str = "live";
 const SCOPE_ALL: &str = "all";
 /// On the document of a note archived, or replaced, as a whole.
 const SCOPE_ARCHIVED: &str = "archived";
+/// On one document of a pinned note, beside its other terms.
+const SCOPE_PINNED: &str = "pinned";
 
 #[derive(Clone, Copy)]
 struct Fields {
@@ -444,8 +446,17 @@ impl SearchIndex {
 
     /// Paths of the notes archived, or replaced by another, as a whole.
     pub fn archived_paths(&self) -> Result<Vec<String>> {
+        self.paths_marked(SCOPE_ARCHIVED)
+    }
+
+    /// Paths of the pinned notes.
+    pub fn pinned_paths(&self) -> Result<Vec<String>> {
+        self.paths_marked(SCOPE_PINNED)
+    }
+
+    fn paths_marked(&self, mark: &str) -> Result<Vec<String>> {
         let searcher = self.reader.searcher();
-        let term = Term::from_field_text(self.fields.scope, SCOPE_ARCHIVED);
+        let term = Term::from_field_text(self.fields.scope, mark);
         let query = TermQuery::new(term, IndexRecordOption::Basic);
         let found = searcher.search(&query, &DocSetCollector).map_err(internal)?;
         let mut paths = Vec::with_capacity(found.len());
@@ -552,16 +563,23 @@ impl SearchIndex {
             return writer.add_document(document(content, &[SCOPE_LIVE, SCOPE_ALL])).map(|_| ());
         }
         let body = content;
-        if memex_archive::note_state(body).shelved() {
-            return writer.add_document(document(body, &[SCOPE_ALL, SCOPE_ARCHIVED])).map(|_| ());
+        let state = memex_archive::note_state(body);
+        // The pin is one more term of the document of the whole note.
+        let whole = |scopes: &[&'static str]| {
+            let mut scopes = scopes.to_vec();
+            if state.pinned {
+                scopes.push(SCOPE_PINNED);
+            }
+            document(body, &scopes)
+        };
+        if state.shelved() {
+            return writer.add_document(whole(&[SCOPE_ALL, SCOPE_ARCHIVED])).map(|_| ());
         }
         match memex_archive::visible(body) {
-            std::borrow::Cow::Borrowed(_) => {
-                writer.add_document(document(body, &[SCOPE_LIVE, SCOPE_ALL])).map(|_| ())
-            }
+            std::borrow::Cow::Borrowed(_) => writer.add_document(whole(&[SCOPE_LIVE, SCOPE_ALL])).map(|_| ()),
             std::borrow::Cow::Owned(visible) => {
                 writer.add_document(document(&visible, &[SCOPE_LIVE]))?;
-                writer.add_document(document(body, &[SCOPE_ALL])).map(|_| ())
+                writer.add_document(whole(&[SCOPE_ALL])).map(|_| ())
             }
         }
     }

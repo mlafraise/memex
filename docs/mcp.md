@@ -134,7 +134,8 @@ brain and folder where it belongs. Search first and update the existing note (`e
 `append_note`) rather than creating a duplicate. Link related notes with [[wiki links]].
 
 Outdated notes: use `archive_note`, with `superseded_by` when a newer note replaces it,
-rather than deleting.
+rather than deleting. Pin a note (`pinned: true`) only when the user asks or says it is
+permanent; never unpin, archive or delete a pinned note on your own.
 
 Some folders may be read-only: if a write is refused, tell the user instead of retrying.
 ```
@@ -194,15 +195,15 @@ are relative to the root of the brain and use `/` (for example `Clients/Martin/b
 |---|---|
 | `list_brains` | Brains the AI can access: id, slug, name, its permission level, number of readable files, and `profile`, the path of the brain's [profile note](#the-profile-note) when it has one the AI may read. |
 | `create_brain` | Creates a new, empty brain (`name`) owned by the user, and opens it to the AI with read and write access. Refused unless the user ticked **Can create new brains** on the consent screen. |
-| `list_directory` | Folders and files under a folder (`path`, default: the root; `recursive`, default: false), with size, hash, last change and level. Archived notes are marked `archived`. |
-| `read_note` | Text of a note with its content hash, last modification time and author. With `outline: true`: only its headings (`level`, `heading`, estimated `tokens` of the section) and the estimated `tokens` of the whole note. With `section`: only the text under that heading, sub-sections included. Archived passages are left out and counted (`archived_passages`) unless `include_archived` is set; `archived` and `superseded_by` say when the note itself is outdated. |
+| `list_directory` | Folders and files under a folder (`path`, default: the root; `recursive`, default: false), with size, hash, last change and level. Archived notes are marked `archived`, pinned notes `pinned`. |
+| `read_note` | Text of a note with its content hash, last modification time and author. With `outline: true`: only its headings (`level`, `heading`, estimated `tokens` of the section) and the estimated `tokens` of the whole note. With `section`: only the text under that heading, sub-sections included. Archived passages are left out and counted (`archived_passages`) unless `include_archived` is set; `archived` and `superseded_by` say when the note itself is outdated, `pinned` that the user asked never to forget it. |
 | `write_note` | Creates a note or replaces its whole content. With `expected_hash` the write is refused if the note changed since it was read. |
 | `edit_note` | Replaces an exact piece of text (`old_text` → `new_text`). The text must occur exactly once unless `replace_all` is set. |
 | `append_note` | Adds text at the end of a note; creates the note if it does not exist. |
 | `move_path` | Moves or renames a note or a folder. |
-| `delete_path` | Deletes a note, or a folder and everything in it; returns the number of files deleted. |
+| `delete_path` | Deletes a note, or a folder and everything in it; returns the number of files deleted. Refused for a pinned note or a folder holding one. |
 | `create_folder` | Creates an empty folder. |
-| `archive_note` | Archives a note that is outdated, or restores it (`archived: false`). With `superseded_by`: marks it as replaced by that note. With `section` or `text`: archives or restores only that passage of the note. Nothing is deleted. |
+| `archive_note` | Archives a note that is outdated, or restores it (`archived: false`). With `superseded_by`: marks it as replaced by that note. With `section` or `text`: archives or restores only that passage of the note. Nothing is deleted. With `pinned: true` or `false` instead: pins the note or unpins it. |
 | `search` | The passages that best answer a `query`: full-text search, fused with semantic search where it is enabled (see [below](#how-search-answers)). Returns `mode` (`hybrid` or `keyword`), `results` (path, title, heading path, excerpt, day of last change), `truncated` and `tokens`. Options: `limit` (default 10, at most 50), `max_tokens` (default 2000), `neighbors` (default 0), `include_archived` (default false), `folder` (default: the whole brain). |
 | `get_links` | Outgoing links, backlinks and unresolved wiki links of a note. |
 | `recent_changes` | Latest changes in a brain (`limit` default 20): path, operation, author, interface, AI client, time (UTC). |
@@ -224,6 +225,12 @@ Safeguards:
 - `write_note` refuses to replace a note when the new content drops one of its archived
   passages, which `read_note` leaves out by default: the AI is told to use `edit_note` or
   `append_note`, or to read the note with `include_archived`.
+- `write_note`, `edit_note` and `append_note` refuse a change that drops `pinned: true`
+  from the front matter of a pinned note or archives it: the AI is told to unpin it with
+  `archive_note` if that is what the user asked. (A person editing the front matter in
+  the editor is free to do so.)
+- `delete_path` refuses a pinned note, and a folder holding one, with `error-pinned`.
+  `move_path` is allowed and keeps the pin.
 
 ### Archiving instead of deleting
 
@@ -252,6 +259,29 @@ marker lines (`<!-- memex:archived -->` … `<!-- /memex:archived -->`). `search
 `include_archived` also returns archived notes, marked `"archived": true`, and looks into
 archived passages by keywords (their text has no vector: semantic search works on what is
 current).
+
+### Pinning: "never forget this"
+
+A pinned note (`pinned: true` in its front matter) is never proposed for sorting and
+cannot be archived or marked as replaced until it is unpinned. Pinning is not a 15th tool
+but one more argument of `archive_note`, the tool that already holds what an AI decides
+about the place of a note in memory:
+
+- `archive_note {brain, path, pinned: true}` pins the note, `pinned: false` unpins it.
+  `pinned` goes alone: with `archived`, `superseded_by`, `section` or `text` the call is
+  refused (`error-invalid`). Same scope and rights as any write, one attributed entry of
+  the history.
+- Archiving, superseding or deleting a pinned note fails with `error-pinned`; pinning an archived
+  or replaced note fails with `error-pin-archived` (restore it first). Archiving a
+  *passage* of a pinned note is allowed.
+- `read_note` returns `"pinned": true`, `list_directory` marks the entry, and each
+  `search` result of a pinned note carries `"pinned": true`. Search does not rank pinned
+  notes higher.
+
+The instructions tell the assistant to pin only when the user asks for it or says
+something is permanent, and never to unpin, archive or delete a pinned note on its own
+initiative. A typical use is the [profile note](#the-profile-note): pin `Profile.md` and
+no clean-up, by a person or an assistant, will archive it.
 
 ## How `search` answers
 

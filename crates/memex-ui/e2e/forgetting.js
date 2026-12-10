@@ -1,5 +1,5 @@
 // End-to-end suite of soft forgetting: archiving a note, "replaced by",
-// archiving a passage of a note, and the notes to sort.
+// archiving a passage of a note, the notes to sort, and pinning a note.
 //
 // Started by run.sh against a server of its own (BASE, SETUP_KEY, WORK).
 'use strict';
@@ -9,8 +9,8 @@ const { suite, assert, eventually, enc, LANG, PASSWORD } = require('./lib');
 const BASE = process.env.BASE;
 const KEY = process.env.SETUP_KEY;
 const T = {
-  en: { archive: 'Archive', restoreNote: 'Restore from the archive', supersede: 'Replaced by…', archivedNote: 'This note is archived', replaced: 'replaced by' },
-  fr: { archive: 'Archiver', restoreNote: 'Sortir des archives', supersede: 'Remplacée par…', archivedNote: 'Cette note est archivée', replaced: 'remplacée par' },
+  en: { archive: 'Archive', restoreNote: 'Restore from the archive', supersede: 'Replaced by…', archivedNote: 'This note is archived', replaced: 'replaced by', pin: 'Pin', unpin: 'Unpin', pinned: 'Pinned', pinnedError: 'A pinned note cannot be', del: 'Delete' },
+  fr: { archive: 'Archiver', restoreNote: 'Sortir des archives', supersede: 'Remplacée par…', archivedNote: 'Cette note est archivée', replaced: 'remplacée par', pin: 'Épingler', unpin: 'Désépingler', pinned: 'Épinglée', pinnedError: 'Une note épinglée ne peut pas', del: 'Supprimer' },
 }[LANG];
 
 const SLUG = 'memoire';
@@ -18,11 +18,13 @@ const OLD = 'Projects/Old plan.md';
 const NEW = 'Projects/New plan.md';
 const OLD_TEXT = '# Old plan\n\nThe quagga roadmap.\n';
 const NEW_TEXT = '# New plan\n\nThe quagga roadmap, revised.\n\n## Before\n\nThe dodo idea was dropped.\n\n### Why\n\nToo slow.\n\n## Next\n\nShip.\n';
+const KEEP = 'Notes/Allergies.md';
+const KEEP_TEXT = '# Allergies\n\nPeanuts. Never forget.\n';
 const STALE = ['Notes/Stale one.md', 'Notes/Stale two.md', 'Notes/Stale three.md'];
 
 (async () => {
   const browser = await chromium.launch();
-  const { test, watch, newContext, api, row, contextMenu, saved, mode, shot, finish, consoleErrors } = suite('forgetting', BASE);
+  const { test, watch, newContext, api, row, menuItem, contextMenu, saved, mode, shot, finish, consoleErrors } = suite('forgetting', BASE);
   console.log(`== soft forgetting suite on ${BASE} ==`);
   const ctx = await newContext(browser);
   const A = api(ctx);
@@ -31,6 +33,7 @@ const STALE = ['Notes/Stale one.md', 'Notes/Stale two.md', 'Notes/Stale three.md
   await A.write(SLUG, OLD, OLD_TEXT);
   await A.write(SLUG, NEW, NEW_TEXT);
   for (const p of STALE) await A.write(SLUG, p, `# ${p}\n\nquagga leftovers\n`);
+  await A.write(SLUG, KEEP, KEEP_TEXT);
   const page = await ctx.newPage();
   watch(page, 'admin');
   await page.addInitScript((l) => localStorage.setItem('memex.lang', l), LANG);
@@ -164,6 +167,57 @@ const STALE = ['Notes/Stale one.md', 'Notes/Stale two.md', 'Notes/Stale three.md
     await mode(page, 'read');
   });
 
+  const pinMark = (p) => page.locator(`.tree [data-path="${p}"] [data-mark=pinned]`);
+  const exactly = (label) => new RegExp(`^\\s*${label}\\s*$`);
+
+  await test('a note is pinned from its menu: a mark in the explorer and in its header', async () => {
+    await page.goto(`${BASE}/b/${SLUG}/${enc(KEEP)}`);
+    await row(page, KEEP).waitFor();
+    assert((await pinMark(KEEP).count()) === 0 && (await page.locator('[data-badge=pinned]').count()) === 0, 'no mark before');
+    await contextMenu(page, KEEP, exactly(T.pin));
+    await pinMark(KEEP).waitFor();
+    const badge = page.locator('.note-tools [data-badge=pinned]');
+    await badge.waitFor();
+    assert((await badge.innerText()).trim() === T.pinned, 'the header says the note is pinned');
+    assert((await A.read(SLUG, KEEP)) === '---\npinned: true\n---\n' + KEEP_TEXT, 'the state is in the note, its text untouched');
+    assert((await changes(KEEP)) === 2, 'one entry of the history for the action');
+    const entry = (await A.get(`/brains/${SLUG}/tree`)).entries.find((e) => e.path === KEEP);
+    assert(entry.pinned === true && !entry.archived, 'the tree says it is pinned');
+    await shot(page, 'forgetting-pinned-note');
+  });
+
+  await test('a pinned note is neither archived nor deleted, by the menu or by the API, until it is unpinned', async () => {
+    await contextMenu(page, KEEP, exactly(T.archive));
+    await page.locator('.toast.error', { hasText: T.pinnedError }).waitFor();
+    const refused = await ctx.request.post(`${BASE}/api/v1/brains/${SLUG}/archive`, { data: { paths: [KEEP], archived: true }, headers: { origin: BASE } });
+    assert(refused.status() === 409 && (await refused.json()).error.code === 'error-pinned', 'the API answers 409 error-pinned');
+    const replaced = await ctx.request.post(`${BASE}/api/v1/brains/${SLUG}/supersede`, { data: { path: KEEP, by: NEW }, headers: { origin: BASE } });
+    assert(replaced.status() === 409, 'nor is it marked as replaced');
+    assert((await A.read(SLUG, KEEP)) === '---\npinned: true\n---\n' + KEEP_TEXT, 'the note is untouched');
+    assert((await archivedRow(KEEP).count()) === 0 && (await changes(KEEP)) === 2, 'nothing was archived or recorded');
+    // Nor deleted, alone or with its folder.
+    for (const target of [KEEP, 'Notes']) {
+      await contextMenu(page, target, exactly(T.del));
+      await page.locator('.dialog .btn.danger').click();
+      await page.locator('.dialog .form-error', { hasText: T.pinnedError }).waitFor();
+      await page.locator('.dialog .dialog-actions .btn:not(.danger)').click();
+      await eventually(async () => (await page.locator('.dialog').count()) === 0, 'the dialog closes');
+    }
+    const gone = await ctx.request.delete(`${BASE}/api/v1/brains/${SLUG}/files/${enc(KEEP)}`, { headers: { origin: BASE } });
+    assert(gone.status() === 409 && (await gone.json()).error.code === 'error-pinned', 'the API answers 409 error-pinned to a deletion');
+    assert((await A.read(SLUG, KEEP)) === '---\npinned: true\n---\n' + KEEP_TEXT && (await row(page, STALE[0]).count()) === 1, 'nothing was deleted');
+    // Unpinned from the menu of the note itself, it is the note it was.
+    await page.locator('.note-tools [aria-haspopup=menu]').click();
+    assert((await (await menuItem(page, exactly(T.pin))).count()) === 0, 'a pinned note offers to unpin, not to pin');
+    await (await menuItem(page, exactly(T.unpin))).click();
+    await eventually(async () => (await A.read(SLUG, KEEP)) === KEEP_TEXT, 'the key is gone, the text as it was');
+    await eventually(async () => (await pinMark(KEEP).count()) === 0 && (await page.locator('[data-badge=pinned]').count()) === 0, 'the marks are gone');
+    assert((await changes(KEEP)) === 3, 'one more entry of the history');
+    // Pinned again for what follows.
+    await contextMenu(page, KEEP, exactly(T.pin));
+    await pinMark(KEEP).waitFor();
+  });
+
   await test('to sort: old notes are listed, several are archived in one action, none on its own', async () => {
     assert((await A.get(`/brains/${SLUG}/to-sort`)).notes.length === 0, 'nothing is old on a fresh server');
     // Notes cannot be aged through the API. The list below is made of real
@@ -173,7 +227,7 @@ const STALE = ['Notes/Stale one.md', 'Notes/Stale two.md', 'Notes/Stale three.md
       const tree = await A.get(`/brains/${SLUG}/tree`);
       const old = Math.floor(Date.now() / 1000) - 400 * 86400;
       const notes = tree.entries
-        .filter((e) => STALE.includes(e.path) && !e.archived)
+        .filter((e) => [...STALE, KEEP].includes(e.path) && !e.archived && !e.pinned)
         .map((e) => ({ path: e.path, size: e.size, updated_at: old, read_at: null, reads: 0, level: 'owner' }));
       await route.fulfill({ json: { notes, total: notes.length, older_than_days: 180, reads_recorded: true, now: old + 400 * 86400 } });
     });
@@ -182,6 +236,7 @@ const STALE = ['Notes/Stale one.md', 'Notes/Stale two.md', 'Notes/Stale three.md
     await page.waitForURL('**view=to-sort');
     const rows = page.locator('[data-list=to-sort] .sort-row');
     await eventually(async () => (await rows.count()) === 3, 'three notes to sort');
+    assert((await page.locator(`.sort-row[data-path="${KEEP}"]`).count()) === 0, 'the pinned note is not proposed');
     const go = page.locator('[data-action=archive-picked]');
     assert(await go.isDisabled(), 'nothing is picked at first');
     await page.locator(`.sort-row[data-path="${STALE[0]}"] input[name=pick]`).check();

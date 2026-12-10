@@ -5,6 +5,13 @@
 //! like any other for sync, nothing new on the disk of an encrypted brain.
 //! What the server keeps beside it is derived and can be rebuilt: the
 //! search index knows which documents are archived.
+//!
+//! Pinning is the opposite gesture, kept the same way (`pinned: true` in
+//! the front matter): a pinned note is never proposed for sorting, and it
+//! is neither archived, replaced nor deleted until someone unpins it
+//! (see [`Service::delete`] for what sync does). Passages of
+//! a pinned note can still be archived: the pin is about the note staying
+//! in use, not about each of its lines staying current.
 
 use crate::files::forbidden_or_missing;
 use crate::Service;
@@ -65,15 +72,19 @@ pub struct ToSort {
     pub now: i64,
 }
 
-/// Paths of the archived notes of each brain, kept until the brain changes
-/// (the entry is trusted under the rule of the link cache).
+/// Paths of the archived notes and of the pinned notes of each brain, kept
+/// until the brain changes (the entry is trusted under the rule of the
+/// link cache).
 #[derive(Default)]
 pub(crate) struct ArchivedCache {
     brains: Mutex<HashMap<String, ArchivedEntry>>,
 }
 
 /// Sequence number of the brain, generation of the link cache, the paths.
-type ArchivedEntry = (i64, u64, Arc<HashSet<String>>);
+type ArchivedEntry = (i64, u64, Marked);
+
+/// Archived paths, pinned paths.
+type Marked = (Arc<HashSet<String>>, Arc<HashSet<String>>);
 
 impl ArchivedCache {
     pub(crate) fn forget(&self, brain_id: &str) {
@@ -83,6 +94,15 @@ impl ArchivedCache {
 
 fn not_a_note() -> Error {
     Error::invalid("error-not-a-note", "only Markdown notes can be archived")
+}
+
+fn pinned(path: &NotePath) -> Error {
+    pinned_refusal(path.as_str(), "archived or replaced")
+}
+
+/// Refusal of what would forget the pinned note `path`.
+pub(crate) fn pinned_refusal(path: &str, what: &str) -> Error {
+    Error::conflict("error-pinned", format!("{path} is pinned: it cannot be {what} until it is unpinned"))
 }
 
 fn range_error(e: RangeError) -> Error {
@@ -198,21 +218,34 @@ impl Service {
     /// Paths of the notes of `brain` that are archived or replaced by
     /// another note, as the search index knows them.
     pub(crate) fn archived_notes(&self, brain: &Brain) -> Result<Arc<HashSet<String>>> {
+        Ok(self.marked_notes(brain)?.0)
+    }
+
+    /// Paths of the pinned notes of `brain`, as the search index knows them.
+    pub(crate) fn pinned_notes(&self, brain: &Brain) -> Result<Arc<HashSet<String>>> {
+        Ok(self.marked_notes(brain)?.1)
+    }
+
+    fn marked_notes(&self, brain: &Brain) -> Result<Marked> {
         let generation = self.links.generation();
-        if let Some((seq, built_at, set)) =
+        if let Some((seq, built_at, sets)) =
             self.archived.brains.lock().unwrap_or_else(|p| p.into_inner()).get(&brain.id)
         {
             if *seq == brain.seq && *built_at == generation {
-                return Ok(set.clone());
+                return Ok(sets.clone());
             }
         }
-        let set: Arc<HashSet<String>> = Arc::new(self.index(brain)?.archived_paths()?.into_iter().collect());
+        let index = self.index(brain)?;
+        let sets: Marked = (
+            Arc::new(index.archived_paths()?.into_iter().collect()),
+            Arc::new(index.pinned_paths()?.into_iter().collect()),
+        );
         self.archived
             .brains
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(brain.id.clone(), (brain.seq, generation, set.clone()));
-        Ok(set)
+            .insert(brain.id.clone(), (brain.seq, generation, sets.clone()));
+        Ok(sets)
     }
 
     /// Rewrites notes through `change`, as one entry of the history.
@@ -278,7 +311,8 @@ impl Service {
     ///
     /// One call is one entry of the history, however many notes it names;
     /// a note already in the wanted state is left untouched. Needs the
-    /// right to write each note.
+    /// right to write each note. A pinned note is not archived: the call
+    /// is refused as a whole.
     pub fn set_archived(
         &self,
         p: &Principal,
@@ -287,14 +321,45 @@ impl Service {
         archived: bool,
     ) -> Result<Vec<FileMeta>> {
         let message = if archived { "Archive" } else { "Restore" };
-        self.rewrite_notes(p, brain_id, paths, message, |_, _, _, text| {
+        self.rewrite_notes(p, brain_id, paths, message, |_, _, path, text| {
             let state = memex_archive::note_state(text);
             if archived {
+                if state.pinned {
+                    return Err(pinned(path));
+                }
                 return Ok((!state.archived).then(|| memex_archive::set_archived(text, true)));
             }
             // Restoring is one action whatever shelved the note.
             let restored = memex_archive::set_archived(text, false);
             Ok(Some(memex_archive::set_superseded_by(&restored, None)))
+        })
+    }
+
+    /// Pins notes, or unpins them: sets `pinned: true` in their front
+    /// matter, or removes it. A pinned note is never proposed for sorting,
+    /// and is neither archived nor replaced until it is unpinned; its
+    /// passages can still be archived.
+    ///
+    /// Like [`Service::set_archived`], one call is one entry of the
+    /// history and needs the right to write each note. An archived or
+    /// replaced note is not pinned: it is restored first, by its own action.
+    pub fn set_pinned(
+        &self,
+        p: &Principal,
+        brain_id: &str,
+        paths: &[String],
+        pinned: bool,
+    ) -> Result<Vec<FileMeta>> {
+        let message = if pinned { "Pin" } else { "Unpin" };
+        self.rewrite_notes(p, brain_id, paths, message, |_, _, path, text| {
+            let state = memex_archive::note_state(text);
+            if pinned && state.shelved() {
+                return Err(Error::conflict(
+                    "error-pin-archived",
+                    format!("{path} is archived: restore it before pinning it"),
+                ));
+            }
+            Ok((state.pinned != pinned).then(|| memex_archive::set_pinned(text, pinned)))
         })
     }
 
@@ -318,6 +383,9 @@ impl Service {
                 let Some(by) = &by else {
                     return Ok(Some(memex_archive::set_superseded_by(text, None)));
                 };
+                if memex_archive::note_state(text).pinned {
+                    return Err(pinned(path));
+                }
                 // A note the caller cannot read answers like one that is not there.
                 let exists =
                     access.can(by, Action::Read) && self.store.get_file(&brain.id, by.as_str())?.is_some();
@@ -428,7 +496,7 @@ impl Service {
     /// Notes that were neither modified nor read for `older_than_days`
     /// (default [`TO_SORT_DAYS`]), least recently used first: candidates
     /// for archiving, which stays the caller's decision. Archived notes are
-    /// not listed.
+    /// not listed, and neither are pinned notes, whatever their age.
     pub fn to_sort(
         &self,
         p: &Principal,
@@ -440,14 +508,14 @@ impl Service {
         let (brain, access) = self.open_brain(p, brain_id)?;
         let days = older_than_days.unwrap_or(TO_SORT_DAYS).clamp(1, 36_500);
         let before = now - days * 86_400;
-        let archived = self.archived_notes(&brain)?;
+        let (archived, pinned) = self.marked_notes(&brain)?;
         let reads = self.reads_of(&brain, None)?;
         let mut notes: Vec<(i64, ToSortNote)> = self
             .store
             .list_files(&brain.id)?
             .into_iter()
             .filter(|f| f.path.to_ascii_lowercase().ends_with(".md"))
-            .filter(|f| access.can_read(&f.path) && !archived.contains(&f.path))
+            .filter(|f| access.can_read(&f.path) && !archived.contains(&f.path) && !pinned.contains(&f.path))
             .filter_map(|f| {
                 let read = reads.get(&f.path).copied();
                 let used = f.updated_at.max(read.map_or(0, |(at, _)| at));

@@ -269,12 +269,14 @@ async fn protocol_basics_are_stateless_json() {
         "[[wiki links]]",
         "archive_note",
         "superseded_by",
+        "`pinned: true`",
+        "never unpin",
         "read-only",
     ] {
         assert!(instructions.contains(word), "instructions do not mention {word}");
     }
-    // Paid for in every conversation: about 200 tokens, at four characters a token.
-    assert!(instructions.len() <= 900, "instructions grew to {} bytes", instructions.len());
+    // Paid for in every conversation: about 240 tokens, at four characters a token.
+    assert!(instructions.len() <= 960, "instructions grew to {} bytes", instructions.len());
 
     let reply = e.post_raw(Some(ADMIN), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
     assert!(reply.status == 202 || reply.status == 200, "{}", reply.status);
@@ -846,6 +848,7 @@ async fn folder_restrictions_are_enforced() {
         ("move_path", json!({ "brain": b, "from": p, "to": "Clients/moved.md" })),
         ("create_folder", json!({ "brain": b, "path": "Clients/New" })),
         ("archive_note", json!({ "brain": b, "path": p })),
+        ("archive_note", json!({ "brain": b, "path": p, "pinned": true })),
         ("archive_note", json!({ "brain": b, "path": p, "text": "TODO call" })),
         ("archive_note", json!({ "brain": b, "path": p, "superseded_by": "Clients/Leroux/note.md" })),
     ];
@@ -868,6 +871,7 @@ async fn folder_restrictions_are_enforced() {
         ("create_folder", json!({ "brain": b, "path": "Finance/New" })),
         ("write_note", json!({ "brain": b, "path": "root.md", "content": "new" })),
         ("archive_note", json!({ "brain": b, "path": "Finance/budget.md" })),
+        ("archive_note", json!({ "brain": b, "path": "Finance/budget.md", "pinned": true })),
         ("archive_note", json!({ "brain": b, "path": "Finance/budget.md", "text": "secret" })),
     ];
     for (tool, args) in attempts {
@@ -914,6 +918,7 @@ async fn read_only_scope_cannot_write() {
         ("create_folder", json!({ "brain": b, "path": "New" })),
         ("archive_note", json!({ "brain": b, "path": p })),
         ("archive_note", json!({ "brain": b, "path": p, "archived": false })),
+        ("archive_note", json!({ "brain": b, "path": p, "pinned": true })),
         ("archive_note", json!({ "brain": b, "path": p, "text": "secret" })),
         ("archive_note", json!({ "brain": b, "path": p, "superseded_by": "Clients/Leroux/note.md" })),
     ];
@@ -1269,6 +1274,118 @@ async fn archiving_a_note_takes_it_out_of_search_until_asked() {
 
     let err = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": "Clients" })).await.err();
     assert!(err.starts_with("error-not-found"), "{err}");
+}
+
+#[tokio::test]
+async fn a_pinned_note_says_so_and_is_not_archived_until_unpinned() {
+    let e = env().await;
+    let b = e.brain();
+    let p = "Clients/Leroux/note.md";
+    let before = e.service.recent_changes(&e.admin, &e.brain.id, 50).unwrap().len();
+
+    let done = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "pinned": true })).await.ok();
+    assert_eq!((&done["pinned"], &done["scope"]), (&json!(true), &json!("note")));
+    assert!(done.get("archived").is_none(), "{done}");
+    assert_eq!(e.service.recent_changes(&e.admin, &e.brain.id, 50).unwrap().len(), before + 1);
+    let text = String::from_utf8(e.service.read(&e.admin, &e.brain.id, p).unwrap().bytes).unwrap();
+    assert!(text.starts_with("---\npinned: true\n---\n# Note"), "{text}");
+
+    // Whoever reads, lists or searches is told.
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p })).await.ok();
+    assert_eq!(note["pinned"], true);
+    assert!(note.get("archived").is_none() && note.get("notice").is_none(), "{note}");
+    let listed = e.call(ADMIN, "list_directory", json!({ "brain": b, "path": "Clients/Leroux" })).await.ok();
+    assert_eq!(listed["entries"][0]["pinned"], true, "{listed}");
+    let found = e.call(ADMIN, "search", json!({ "brain": b, "query": "zebras" })).await.ok();
+    let pinned: Vec<&Value> =
+        found["results"].as_array().unwrap().iter().filter(|r| r["pinned"] == true).collect();
+    assert_eq!(pinned.len(), 1, "{found}");
+    assert_eq!(pinned[0]["path"], p);
+
+    // Neither archived nor replaced, and a rewrite cannot drop the pin.
+    for args in [
+        json!({ "brain": b, "path": p }),
+        json!({ "brain": b, "path": p, "superseded_by": "Finance/budget.md" }),
+    ] {
+        let err = e.call(ADMIN, "archive_note", args.clone()).await.err();
+        assert!(err.starts_with("error-pinned"), "{args}: {err}");
+    }
+    for content in ["# Note\n\nRewritten.\n", "---\npinned: true\narchived: true\n---\n# Note\n"] {
+        let err =
+            e.call(ADMIN, "write_note", json!({ "brain": b, "path": p, "content": content })).await.err();
+        assert!(err.starts_with("error-pinned") && err.contains("`pinned: false`"), "{err}");
+    }
+    let kept = "---\npinned: true\n---\n# Note\n\nLeroux likes zebras, still.\n";
+    e.call(ADMIN, "write_note", json!({ "brain": b, "path": p, "content": kept })).await.ok();
+    // Nor can an edit or an addition, while changes that keep the pin go through.
+    for (old, new) in [
+        ("pinned: true\n", ""),
+        ("pinned: true", "pinned: false"),
+        ("pinned: true", "pinned: true\narchived: true"),
+    ] {
+        let args = json!({ "brain": b, "path": p, "old_text": old, "new_text": new });
+        let err = e.call(ADMIN, "edit_note", args.clone()).await.err();
+        assert!(err.starts_with("error-pinned") && err.contains("`pinned: false`"), "{args}: {err}");
+    }
+    let bare = "Clients/Leroux/bare.md";
+    e.call(ADMIN, "write_note", json!({ "brain": b, "path": bare, "content": "---\npinned: true\n" }))
+        .await
+        .ok();
+    e.call(ADMIN, "append_note", json!({ "brain": b, "path": bare, "content": "---\nBody\n" })).await.ok();
+    let pinned_now = e.call(ADMIN, "read_note", json!({ "brain": b, "path": bare })).await.ok();
+    assert_eq!(pinned_now["pinned"], true, "{pinned_now}");
+    let err = e
+        .call(ADMIN, "edit_note", json!({ "brain": b, "path": bare, "old_text": "---\nBody", "new_text": "archived: true\n---\nBody" }))
+        .await
+        .err();
+    assert!(err.starts_with("error-pinned"), "{err}");
+    let stored = |path: &'static str| {
+        String::from_utf8(e.service.read(&e.admin, &e.brain.id, path).unwrap().bytes).unwrap()
+    };
+    assert_eq!(stored(p), kept);
+    e.call(ADMIN, "edit_note", json!({ "brain": b, "path": p, "old_text": "still", "new_text": "still" }))
+        .await
+        .ok();
+    e.call(ADMIN, "append_note", json!({ "brain": b, "path": p, "content": "More.\n" })).await.ok();
+    assert_eq!(stored(p), format!("{kept}More.\n"));
+    e.call(ADMIN, "edit_note", json!({ "brain": b, "path": p, "old_text": "More.\n", "new_text": "" }))
+        .await
+        .ok();
+
+    // Not deleted, alone or with its folder; moved, it stays pinned.
+    for path in [p, "Clients/Leroux", "Clients"] {
+        let err = e.call(ADMIN, "delete_path", json!({ "brain": b, "path": path })).await.err();
+        assert!(err.starts_with("error-pinned"), "{path}: {err}");
+    }
+    assert_eq!(stored(p), kept);
+    e.call(ADMIN, "delete_path", json!({ "brain": b, "path": bare })).await.err();
+    e.call(ADMIN, "archive_note", json!({ "brain": b, "path": bare, "pinned": false })).await.ok();
+    e.call(ADMIN, "delete_path", json!({ "brain": b, "path": bare })).await.ok();
+    let moved = "Clients/Leroux/moved.md";
+    e.call(ADMIN, "move_path", json!({ "brain": b, "from": p, "to": moved })).await.ok();
+    assert_eq!(e.call(ADMIN, "read_note", json!({ "brain": b, "path": moved })).await.ok()["pinned"], true);
+    e.call(ADMIN, "move_path", json!({ "brain": b, "from": moved, "to": p })).await.ok();
+    // A passage of a pinned note can be archived.
+    let passage = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "text": "still" })).await.ok();
+    assert_eq!(passage["scope"], "passage");
+    // `pinned` is an action of its own.
+    for args in [
+        json!({ "brain": b, "path": p, "pinned": false, "archived": true }),
+        json!({ "brain": b, "path": p, "pinned": true, "text": "zebras" }),
+        json!({ "brain": b, "path": p, "pinned": true, "superseded_by": "Finance/budget.md" }),
+    ] {
+        let err = e.call(ADMIN, "archive_note", args.clone()).await.err();
+        assert!(err.starts_with("error-invalid"), "{args}: {err}");
+    }
+
+    let back = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "pinned": false })).await.ok();
+    assert_eq!(back["pinned"], false);
+    let note = e.call(ADMIN, "read_note", json!({ "brain": b, "path": p })).await.ok();
+    assert!(note.get("pinned").is_none(), "{note}");
+    e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p })).await.ok();
+    // An archived note is restored before it is pinned.
+    let err = e.call(ADMIN, "archive_note", json!({ "brain": b, "path": p, "pinned": true })).await.err();
+    assert!(err.starts_with("error-pin-archived"), "{err}");
 }
 
 #[tokio::test]

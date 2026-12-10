@@ -125,6 +125,9 @@ there.
 The suites share `e2e/lib.js`:
 
 - `suite.js` — the web UI against the real server;
+- `import.js` — importing existing notes (a folder, a `.zip` of a Notion export,
+  "Import here"), against a server of its own; the import from the disk in the desktop
+  app is a step of `desktop.js` that only runs against the real local instance;
 - `desktop.js` — the desktop mode. The local instance of the desktop app is played by
   `desktop-double.js`, a test double that answers `/api/v1/desktop/*` and proxies everything
   else to the test server. Set `DESKTOP_BASE=http://127.0.0.1:<port>` to run against a real
@@ -137,7 +140,7 @@ The suites share `e2e/lib.js`:
   a listener of the script, through a Resend channel whose API address points at it;
 - `forgetting.js` — soft forgetting, against a server of its own: archiving a note from the
   explorer, "replaced by", archiving a section or the selected lines from the editor,
-  restoring from the reading view, and the "To sort" view. Notes cannot be aged through the
+  restoring from the reading view, pinning (menu, marks, archiving refused) and the "To sort" view. Notes cannot be aged through the
   API, so that view is shown a list of real notes in place of the server's answer; the
   archive actions go to the server.
 
@@ -189,6 +192,11 @@ Nothing is deleted or archived on its own; the app only offers.
   view, where each has a *Restore* button. They are two marker lines in the Markdown
   (`<!-- memex:archived -->` … `<!-- /memex:archived -->`), so they can also be typed or
   removed by hand.
+- **Pinned.** *Pin* in the same menus marks a note as never to be forgotten: a pin beside
+  its name in the explorer and a *Pinned* mark in its header. A pinned note never appears
+  in *To sort*, and *Archive*, *Replaced by…* and *Delete* (of the note or of a folder holding it) answer that it must be unpinned first
+  (*Unpin*, same menus). Lines of it can still be archived. An archived note offers
+  *Restore*, not *Pin*.
 - **Search and graph** leave archived notes and passages out; each has a button to include them.
 - **To sort** (activity bar, command palette, phone: *More*) lists the notes of the brain
   that nobody modified or opened for 180 days, with one-click archiving and a multiple

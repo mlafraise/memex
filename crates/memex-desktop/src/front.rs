@@ -195,6 +195,10 @@ fn target(method: &Method, segments: &[&str], local_mode: bool) -> Target {
         // Signing in and out is `desktop/connect` and `desktop/disconnect`;
         // the local instance's own sync endpoints serve nobody.
         ["auth", ..] | ["sync", ..] => Target::Absent,
+        // An import is started through `desktop/import`, which creates a
+        // new brain where the space keeps its brains and holds the lock
+        // of the brain it fills; only its progress is read here.
+        ["imports", ..] if *method != Method::GET => Target::Absent,
         ["users", ..]
         | ["invitations", ..]
         | ["invite", ..]
@@ -420,6 +424,10 @@ async fn desktop(core: Arc<Core>, req: Request, rest: &[&str]) -> Response {
             (Method::POST, ["moves"]) => {
                 let body: crate::transfer::MoveRequest = read_json(req).await?;
                 Ok(Json(core.start_transfer(body).await?).into_response())
+            }
+            (Method::POST, ["import"]) => {
+                let body: crate::import::ImportRequest = read_json(req).await?;
+                Ok(Json(json!({ "import": core.start_import(body).await? })).into_response())
             }
             (Method::POST, ["moves", id, "dismiss"]) => {
                 Ok(Json(core.dismiss_transfer(id).await?).into_response())
@@ -701,6 +709,7 @@ mod tests {
             (Method::POST, "brains/b1/archive"),
             (Method::POST, "brains/b1/archive/passage"),
             (Method::POST, "brains/b1/supersede"),
+            (Method::POST, "brains/b1/pin"),
             (Method::GET, "brains/b1/to-sort"),
             // Brains are created, renamed, measured and exported here.
             (Method::POST, "brains"),
@@ -761,6 +770,7 @@ mod tests {
             (Method::POST, "brains/b1/archive"),
             (Method::POST, "brains/b1/archive/passage"),
             (Method::POST, "brains/b1/supersede"),
+            (Method::POST, "brains/b1/pin"),
             (Method::GET, "brains/b1/to-sort"),
         ] {
             assert_eq!(to(method.clone(), path), Target::Local, "{method} {path}");

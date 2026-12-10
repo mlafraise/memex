@@ -318,6 +318,7 @@ pub fn Explorer(#[prop(into)] active: Signal<String>) -> impl IntoView {
                 <span class="name">{row.name.clone()}</span>
                 {show_ext.then(|| view! { <span class="ext">{ext.clone()}</span> })}
                 {row.archived.then(|| view! { <span class="lock" title=tr("ui-archived") aria-label=tr("ui-archived")>{icon("archive")}</span> })}
+                {row.pinned.then(|| view! { <span class="lock" data-mark="pinned" title=tr("ui-pinned") aria-label=tr("ui-pinned")>{icon("pin")}</span> })}
                 {row.restricted.then(|| view! { <span class="lock" title=tr("ui-restricted") aria-label=tr("ui-restricted")>{icon("lock")}</span> })}
             </a>
         }
@@ -516,6 +517,13 @@ pub fn BrainMenu() -> impl IntoView {
                 {tr("ui-new-brain")}
             </button>
         </Show>
+        // Existing notes come in as a new brain, or into the brain that is open.
+        <Show when=move || state.me().map(|m| m.can_create_brain).unwrap_or(false) || state.dir_level("").can_write()>
+            <button class="menu-item" role="menuitem" type="button" data-action="import" on:click=move |_| state.modal.set(Some(Modal::Import { into: None }))>
+                {icon("upload")}
+                {tr("ui-import")}
+            </button>
+        </Show>
         // Desktop app: a brain one owns can be copied to another space.
         <Show when=move || state.is_desktop() && state.brain().is_some_and(|b| b.level >= Level::Owner)>
             <button class="menu-item" role="menuitem" type="button" data-action="copy-brain" on:click=move |_| {
@@ -554,7 +562,7 @@ pub fn TreeMenu() -> impl IntoView {
         };
         let write = level.can_write();
         let owner = level >= Level::Owner;
-        let (x, y) = clamp_position(menu.x, menu.y, 210, if menu.is_dir { 332 } else { 320 });
+        let (x, y) = clamp_position(menu.x, menu.y, 210, if menu.is_dir { 360 } else { 320 });
         let slug = state.slug.get_untracked();
         let link = format!("{}{}", util::origin(), url_for(&slug, &path));
         let download = format!("{}?download=1", api::file_url(&slug, &path));
@@ -589,6 +597,7 @@ pub fn TreeMenu() -> impl IntoView {
                         {item("note", "ui-new-note", false, modal(Modal::NewNote { dir: path.clone() }))}
                         {item("folder", "ui-new-folder", false, modal(Modal::NewFolder { dir: path.clone() }))}
                         {picker.map(|pk| item("upload", "ui-upload-files", false, Box::new(move || pk.0.run(p.get_value()))))}
+                        {item("upload", "ui-import-here", false, modal(Modal::Import { into: Some(path.clone()) }))}
                     }
                 })}
                 {(write && !is_root).then(|| {
@@ -600,8 +609,18 @@ pub fn TreeMenu() -> impl IntoView {
                 })}
                 // Forgetting demotes, never deletes; and only notes, not folders.
                 {(write && !menu.is_dir && paths::is_markdown(&path)).then(|| {
-                    let archived = state.entry_untracked(&path).is_some_and(|e| e.archived);
+                    let entry = state.entry_untracked(&path);
+                    let archived = entry.as_ref().is_some_and(|e| e.archived);
+                    let pinned = entry.as_ref().is_some_and(|e| e.pinned);
                     view! {
+                        // Pinning is the opposite gesture; an archived note is restored first.
+                        {if pinned {
+                            Some(item("pin", "ui-unpin", false, Box::new(move || state.pin_notes(vec![p.get_value()], false))))
+                        } else if !archived {
+                            Some(item("pin", "ui-pin", false, Box::new(move || state.pin_notes(vec![p.get_value()], true))))
+                        } else {
+                            None
+                        }}
                         {if archived {
                             item("archive", "ui-restore-note", false, Box::new(move || state.archive_notes(vec![p.get_value()], false)))
                         } else {

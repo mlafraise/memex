@@ -38,7 +38,7 @@ Base path: `/api/v1`. JSON in, JSON out, unless stated otherwise.
 | POST | `/auth/login` | `{email, password, device_name?}` → `{user}` + cookie, or `{user, token}` when `device_name` is set |
 | POST | `/auth/logout` | → 204 |
 | POST | `/auth/register` | `{email, name, password, locale?, accept_terms?}` → 202. Open registration (see below). |
-| POST | `/auth/verify/{token}` | → `{email}`. Confirms an e-mail address (and, for a sign-up, the name and password typed with that link); signs nobody in. Called by the button of the page the link opens, never by opening the link. |
+| POST | `/auth/verify/{token}` | `{password}` → `{email}`. Confirms an e-mail address (and, for a sign-up, the name and password typed with that link) when `password` is the one the link stands for; signs nobody in. Called by the form of the page the link opens, never by opening the link. |
 | POST | `/auth/verify/resend` | `{email}` → 204 always. Sends the confirmation link again. |
 | GET | `/me` | → `{user, can_create_brain, delegated, pending_email, brains_private, encryption?}`. `brains_private`: sign-ups are open, so the administrator role opens no brain ([hosting](hosting.md)). |
 | PATCH | `/me` | `{name?, email?, locale?, current_password?}` → `{user, pending_email?}`. Changing `email` requires `current_password`; the address the account has is told by e-mail. |
@@ -89,6 +89,14 @@ exists ([hosting](hosting.md)); otherwise `POST /auth/register` answers 403
   link used cancels the others. "Send the link again" replaces the last
   link sent. A mailbox gets at most 3 of these messages an hour, sign-ups
   included (429 beyond).
+- `POST /auth/verify/{token}` takes `{password}`: the password sent with
+  the sign-up the link belongs to, or the password of the account for a
+  link that only confirms an address (an account made from an invitation,
+  a change of address). A wrong one answers 403 `error-credentials`,
+  leaves the link usable and is counted per account with the settings of
+  failed sign-ins (429 `error-rate-limited` once the budget is spent). A
+  link that is unknown, used or expired answers 404 `error-token-invalid`
+  whatever the password.
 - While sign-ups are open, `PATCH /me` does not change `email` at once: it
   sends a link to the new address and answers with `pending_email`, the
   same way whether or not that address is taken.
@@ -144,7 +152,7 @@ invitation that was not sent by an administrator answers 409
 | GET | `/brains` | → `{brains: [{id, slug, name, created_by, created_at, seq, level, file_count, encrypted?, locked?, converting?}]}`. See [Encrypted brains](#encrypted-brains). |
 | POST | `/brains` | `{name, encrypted?}` → `{brain}` |
 | GET / PATCH / DELETE | `/brains/{brain}` | PATCH `{name}`. Owner of the root only. An administrator may DELETE any brain, including one they cannot open. |
-| GET | `/brains/{brain}/tree` | → `{entries: [{path, is_dir, size, hash, updated_at, updated_by, level, restricted, archived?}], seq}` — the whole visible tree, sorted by path. `archived` is present (and true) on a note that is archived or replaced by another. |
+| GET | `/brains/{brain}/tree` | → `{entries: [{path, is_dir, size, hash, updated_at, updated_by, level, restricted, archived?}], seq}` — the whole visible tree, sorted by path. `archived` is present (and true) on a note that is archived or replaced by another, `pinned` on a pinned note. |
 | GET | `/brains/{brain}/files/{path}` | raw content. Headers: `X-Memex-Hash`, `X-Memex-Seq`, `X-Memex-Updated-At`. `?seq=N` reads an old version, `?download=1` forces a download. |
 | PUT | `/brains/{brain}/files/{path}` | raw body (≤ 50 MB). Query: `mode=overwrite\|create\|merge`, `base=<hash>` (merge), `if_match=<hash>`, `autosave=1` (a save of the editor, see [History entries](#history-entries)). → `{outcome, meta, content?, conflict_path?, conflict_meta?}` |
 | DELETE | `/brains/{brain}/files/{path}` | file or folder (recursive). `?if_match=`. → `{deleted}` |
@@ -157,6 +165,7 @@ invitation that was not sent by an administrator answers 409
 | POST | `/brains/{brain}/archive` | `{paths: [..], archived}` → `{files: [meta]}`. Archives notes or restores them. See [Soft forgetting](#soft-forgetting). |
 | POST | `/brains/{brain}/archive/passage` | `{path, archived, lines?: [first, last], section?, text?, all?, if_match?}` → `{meta}`. Archives or restores a passage of a note. |
 | POST | `/brains/{brain}/supersede` | `{path, by}` → `{meta}`. Marks a note as replaced by the note `by`; `by: null` removes the mark. |
+| POST | `/brains/{brain}/pin` | `{paths: [..], pinned}` → `{files: [meta]}`. Pins notes or unpins them. See [Soft forgetting](#soft-forgetting). |
 | GET | `/brains/{brain}/to-sort?days=&limit=` | → `{notes: [{path, size, updated_at, read_at, reads, level}], total, older_than_days, reads_recorded, now}`: notes nobody modified or read for a long time. |
 | GET | `/brains/{brain}/changes?limit=` | → `{changes, now}` recent activity |
 | GET | `/brains/{brain}/changes?since=&wait=&limit=` | → `{changes, cursor, now}`: the [change feed](integrations.md#change-feed), oldest first from a cursor; `wait` (≤ 30 s) long-polls |
@@ -323,8 +332,27 @@ note; a note they cannot read answers `404`).
   is ignored, and the note then reads in full: malformed markers never hide
   text. Text between markers stays in the file and is returned by
   `GET /brains/{brain}/files/{path}` like the rest.
+- **Pinned.** The opposite gesture: `pinned: true` in the front matter marks
+  a note that must never be forgotten. `POST /brains/{brain}/pin` sets or
+  removes it on every note of `paths`, with the rules of `/archive` (one
+  entry of the history, all or nothing, the right to write each note). A
+  pinned note is never listed to sort, whatever its age, and is neither
+  archived, replaced nor deleted until it is unpinned: `/archive`,
+  `/supersede` and `DELETE /brains/{brain}/files/{path}` answer
+  `409 error-pinned`, for a person and for an AI client alike. A call naming
+  several notes is refused as a whole, and so is the deletion of a folder
+  that holds a pinned note (the message names one the caller can read).
+  Moving or renaming a pinned note is allowed and keeps the pin. A deletion
+  pushed by a sync client is not refused: a rename made on a device arrives
+  as a deletion and a creation, and refusing the first would leave the note
+  in both places; the deleted version stays in the history. Passages of a pinned note
+  can still be archived: the pin keeps the note in use, not each of its
+  lines current. An archived or replaced note is not pinned
+  (`409 error-pin-archived`): restore it first. The pin changes nothing in
+  search, ranking included. Like `archived`, the key can be typed in any
+  editor; a note that holds both by hand stays archived until restored.
 - **To sort.** `GET /brains/{brain}/to-sort` lists the notes the caller can
-  read that are not archived and were neither modified nor read for `days`
+  read that are not archived, not pinned, and were neither modified nor read for `days`
   (default 180), least recently used first, at most `limit` (default 200, at
   most 1000); `total` counts them all. `read_at` and `reads` say when the note
   was last read and how many times since reads are recorded. In an
@@ -487,6 +515,14 @@ cookie).
 See [sync-protocol.md](sync-protocol.md): `GET /sync/{brain}/snapshot`,
 `GET /sync/{brain}/changes?since=`, `GET /sync/{brain}/blob?path=&hash=`,
 `POST /sync/{brain}/push`.
+
+## Importing existing notes
+
+`POST /imports` opens an import session; the files of a folder are then
+sent one by one, or a `.zip` archive whole, and `POST /imports/{id}/finish`
+answers with the report. The routes, the limits and the rules (nothing is
+replaced, refused names are cleaned, links follow) are in
+[import.md](import.md).
 
 ## Other
 

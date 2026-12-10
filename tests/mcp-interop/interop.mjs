@@ -151,7 +151,7 @@ step("discovery, dynamic registration, PKCE authorization and token exchange");
 assert.equal(client.getServerVersion().name, "memex");
 assert.match(client.getInstructions() ?? "", /brain/i);
 // The server presents itself as the user's memory, to any client, and says how to write.
-for (const word of [/long-term memory/, /list_brains/, /`profile`/, /`search`/, /archive_note/])
+for (const word of [/long-term memory/, /list_brains/, /`profile`/, /`search`/, /archive_note/, /pinned/])
   assert.match(client.getInstructions(), word);
 const { tools } = await client.listTools();
 assert.deepEqual(
@@ -219,6 +219,15 @@ r = await call("read_note", { brain: brain.slug, path: "Clients/brief.md" });
 assert.doesNotMatch((r.structuredContent ?? JSON.parse(text(r))).content, /Updated by the AI/);
 assert.equal((r.structuredContent ?? JSON.parse(text(r))).archived_passages, 1);
 r = await call("archive_note", { brain: brain.slug, path: "Clients/brief.md", text: "Updated by the AI.", archived: false });
+assert.notEqual(r.isError, true, text(r));
+r = await call("archive_note", { brain: brain.slug, path: "Clients/brief.md", pinned: true });
+assert.equal((r.structuredContent ?? JSON.parse(text(r))).pinned, true);
+r = await call("read_note", { brain: brain.slug, path: "Clients/brief.md" });
+assert.equal((r.structuredContent ?? JSON.parse(text(r))).pinned, true);
+r = await call("archive_note", { brain: brain.slug, path: "Clients/brief.md" });
+assert.equal(r.isError, true, "a pinned note must not be archived");
+assert.match(text(r), /error-pinned/);
+r = await call("archive_note", { brain: brain.slug, path: "Clients/brief.md", pinned: false });
 assert.notEqual(r.isError, true, text(r));
 r = await call("archive_note", { brain: brain.slug, path: "Finance/budget.md" });
 assert.equal(r.isError, true, "archiving outside the consent must fail");

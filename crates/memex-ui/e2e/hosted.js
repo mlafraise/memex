@@ -19,13 +19,13 @@ const T = {
     needsEmail: 'need an e-mail channel', signupTitle: 'Create your account', inbox: 'Check your inbox',
     unverified: 'Confirm your e-mail address first', confirmed: 'is confirmed', noBrain: 'No brain yet',
     newBrain: 'New brain', quotaBrains: 'number of brains your account may own', of: '1 of 1',
-    toldByMail: 'is told by e-mail', waiting: 'Waiting for an account', help: 'Help & feedback',
+    toldByMail: 'is told by e-mail', waiting: 'Waiting for an account', help: 'Help & feedback', private: 'Private',
   },
   fr: {
     needsEmail: 'besoin d’un canal e-mail', signupTitle: 'Crée ton compte', inbox: 'Regarde ta boîte de réception',
     unverified: 'Confirme d\'abord ton adresse e-mail', confirmed: 'est confirmée', noBrain: 'Pas encore de brain',
     newBrain: 'Nouveau brain', quotaBrains: 'nombre de brains que ton compte peut posséder', of: '1 sur 1',
-    toldByMail: 'reçoit un e-mail', waiting: 'En attente d’un compte', help: 'Aide et retours',
+    toldByMail: 'reçoit un e-mail', waiting: 'En attente d’un compte', help: 'Aide et retours', private: 'Privé',
   },
 }[LANG];
 
@@ -165,6 +165,7 @@ const T = {
     const link = linkIn(await mailFor(ZOE, before), 'verify-email');
     assert(link !== first, 'a new link');
     await page.goto(BASE + first);
+    await page.fill('[data-screen=verify] input[name=password]', PASSWORD);
     await page.locator('[data-action=confirm-email]').click();
     await page.locator('[data-screen=verify-failed]').waitFor();
     consoleErrors.length = 0; // the dead link logs its 404
@@ -175,6 +176,15 @@ const T = {
     const early = await zoe.ctx.request.post(BASE + '/api/v1/auth/login', { data: { email: ZOE, password: PASSWORD } });
     assert(early.status() === 403, 'a link that was only opened confirms nothing');
     consoleErrors.length = 0;
+    // The link takes the password typed at sign-up; a wrong one leaves
+    // the page, and the link, as they were.
+    await page.fill('[data-screen=verify] input[name=password]', 'not-the-password');
+    await page.locator('[data-action=confirm-email]').click();
+    await page.locator('[data-screen=verify] .form-error').waitFor();
+    const wrong = await zoe.ctx.request.post(BASE + '/api/v1/auth/login', { data: { email: ZOE, password: PASSWORD } });
+    assert(wrong.status() === 403, 'a wrong password confirms nothing');
+    consoleErrors.length = 0; // the refused password logs its 403
+    await page.fill('[data-screen=verify] input[name=password]', PASSWORD);
     await page.locator('[data-action=confirm-email]').click();
     await page.locator('[data-screen=verified]', { hasText: T.confirmed }).waitFor();
     assert((await zoe.ctx.request.get(BASE + '/api/v1/me')).status() === 401, 'the link signs nobody in');
@@ -249,6 +259,7 @@ const T = {
     await signUpForm(yan.page, 'Yan Hosted', YAN);
     await yan.page.locator('[data-screen=signup-sent]').waitFor();
     await yan.page.goto(BASE + linkIn(await mailFor(YAN, seen), 'verify-email'));
+    await yan.page.fill('[data-screen=verify] input[name=password]', PASSWORD);
     await yan.page.locator('[data-action=confirm-email]').click();
     await yan.page.locator('[data-screen=verified]').waitFor();
     await signIn(yan.page, YAN);
@@ -308,6 +319,7 @@ const T = {
     await kim.page.locator('[data-screen=signup-sent]').waitFor();
     assert((await zoe.api.get(`/brains/${slug}/shares`)).shares.length === 1, 'still waiting until the address is confirmed');
     await kim.page.goto(BASE + linkIn(await mailFor(KIM, seen), 'verify-email'));
+    await kim.page.fill('[data-screen=verify] input[name=password]', PASSWORD);
     await kim.page.locator('[data-action=confirm-email]').click();
     await kim.page.locator('[data-screen=verified]').waitFor();
     await signIn(kim.page, KIM);
@@ -404,6 +416,39 @@ const T = {
     await admin.locator('.dialog').waitFor({ state: 'detached' });
     await eventually(async () => !(await zoe.api.get('/brains')).brains.some((b) => b.slug === spam), 'the brain is gone for its owner');
     assert((await zoe.api.get('/brains')).brains.some((b) => b.slug === slug), 'the other one is untouched');
+    assert(consoleErrors.length === 0, 'console errors:\n' + consoleErrors.join('\n'));
+  });
+
+  await test('administrators: every brain of the instance is listed with its owners; a private one is marked and cannot be opened', async () => {
+    // A brain made by an account from before sign-ups, once they are
+    // closed again, is one the role opens.
+    await A.patch('/admin/settings', { registration: 'closed' });
+    await A.post('/brains', { name: 'Handbook' });
+    await admin.goto(`${BASE}/admin/brains`);
+    await admin.locator('nav.subnav a[href="/admin/brains"][aria-current=page]').waitFor();
+    const table = admin.locator('[data-table=instance-brains]');
+    const normal = table.locator('tbody tr', { hasText: 'Handbook' });
+    await normal.locator('a[href="/b/handbook"]', { hasText: 'Handbook' }).waitFor();
+    assert((await normal.locator('[data-badge=private]').count()) === 0, 'a brain the role opens is not marked');
+    assert((await normal.locator('[data-cell=owners]').innerText()).includes(EMAIL), 'its owner: ' + await normal.innerText());
+    // Zoé's brain dates from open sign-ups: its name and its owner, no link.
+    const priv = table.locator('tbody tr', { hasText: 'Clients' });
+    await priv.locator('[data-badge=private]', { hasText: T.private }).waitFor();
+    const text = await priv.innerText();
+    assert(text.includes('Clients') && text.includes('Zoé Hosted') && text.includes(ZOE), 'name and owner: ' + text);
+    assert((await priv.locator('a').count()) === 0, 'no link to a brain that would not open');
+    assert((await A.raw(`/brains/${slug}/tree`)).status() === 404, 'and it does not open');
+    assert((await table.locator('tbody tr').count()) === 3, 'every brain of the instance is there');
+    assert(!(await admin.locator('[data-panel=instance-brains]').innerHTML()).includes(slug), 'neither its address nor anything it holds');
+    await shot(admin, 'admin-instance-brains');
+
+    // A member has neither the entry nor the list.
+    await zoe.page.goto(`${BASE}/admin/brains`);
+    await zoe.page.locator('nav.subnav a[href="/admin/members"]').waitFor();
+    assert((await zoe.page.locator('nav.subnav a[href="/admin/brains"]').count()) === 0, 'no Brains entry for a member');
+    assert((await zoe.page.locator('[data-panel=instance-brains]').count()) === 0, 'nor the list');
+    assert((await zoe.api.raw('/admin/brains')).status() === 403, 'the server refuses it too');
+    await A.patch('/admin/settings', { registration: 'open' });
     assert(consoleErrors.length === 0, 'console errors:\n' + consoleErrors.join('\n'));
   });
 

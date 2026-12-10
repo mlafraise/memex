@@ -15,6 +15,7 @@ mod events;
 mod files;
 mod grants;
 mod graph;
+mod import;
 mod indexes;
 mod maintenance;
 mod private;
@@ -31,6 +32,10 @@ pub use events::Event;
 pub use files::{redact_change, FileContent, TreeEntry, WriteMode, WriteOutcome, AUTOSAVE_WINDOW_SECS};
 pub use grants::{GrantInfo, Shared, PENDING_SHARE_TTL};
 pub use graph::{Graph, GraphEdge, GraphNode, LinkInfo};
+pub use import::{
+    ImportBrain, ImportFailure, ImportLimits, ImportReport, ImportState, ImportStatus, ImportTarget,
+    RenamedFile, SkippedFile, SourceFile, SourceKind, IMPORT_IDLE,
+};
 pub use indexes::{IndexLimits, INDEX_IDLE_SECS, INDEX_WRITER_IDLE_SECS, MAX_OPEN_INDEXES};
 pub use maintenance::{ReconcileReport, SyncedChange};
 pub use quota::{OwnedBrain, Usage};
@@ -96,6 +101,8 @@ pub struct Service {
     /// Stored paths already reported as unusable (see
     /// [`Service::usable_path`]).
     bad_paths: Mutex<std::collections::HashSet<(String, String)>>,
+    /// Imports under way (see [`import`]).
+    imports: import::Imports,
     /// Called with each event at the moment it is emitted, so that a test
     /// can look at the state its listeners would find.
     #[cfg(test)]
@@ -190,6 +197,7 @@ impl Service {
             reads: reads::ReadLog::default(),
             indexes_checked: std::sync::RwLock::default(),
             bad_paths: Mutex::default(),
+            imports: import::Imports::default(),
             #[cfg(test)]
             emit_observer: Mutex::default(),
         };

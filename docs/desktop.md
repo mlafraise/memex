@@ -362,6 +362,17 @@ All under `/api/v1/desktop/`. Errors use the usual
   Copies a brain (`from` defaults to the current space; `mode` is `copy`
   or `move`) — see *Copying a brain to another space*.
   `POST moves/{id}/dismiss` forgets a transfer that is done or failed.
+- `POST import` with `{ "path", "space"?, "brain"?, "folder"? }` →
+  `{ "import" }`. Imports a folder of this computer, or a `.zip` file,
+  named by its absolute path (see [Importing existing notes](import.md)).
+  Without `brain` a brain named after the folder is created: in a server
+  space on the server first, in the Local space on the device. The core
+  reads the disk itself and writes through the local instance, so the
+  files are copied, never moved, and reach the server by the usual sync.
+  The call answers at once; the page follows the import with
+  `GET /api/v1/imports/{id}`. A folder that holds the notes of Memex, or
+  lies inside them, is refused (`error-import-source`). The other
+  `/imports` routes of the server API are not offered by the app.
 - `POST sync` and the sync status mean nothing in Local mode: the pass
   has no brain to visit.
 - `POST sync` → state, after a pass on every brain of every space that is

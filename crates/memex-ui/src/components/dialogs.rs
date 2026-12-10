@@ -33,6 +33,9 @@ pub fn ModalHost() -> impl IntoView {
             Modal::Share { path } => view! { <ShareDialog path=path /> }.into_any(),
             Modal::Supersede { path } => view! { <Supersede path=path /> }.into_any(),
             Modal::NewBrain => view! { <NewBrain /> }.into_any(),
+            Modal::Import { into } => {
+                view! { <crate::components::import::ImportDialog into=into /> }.into_any()
+            }
             Modal::EncryptBrain { slug, name } => view! { <EncryptBrain slug=slug name=name /> }.into_any(),
             Modal::RecoveryKey => view! { <RecoveryKeyDialog /> }.into_any(),
             Modal::RemoveSpace { space } => {

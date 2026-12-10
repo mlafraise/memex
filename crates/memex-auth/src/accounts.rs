@@ -530,13 +530,28 @@ pub struct Confirmed {
     pub previous_email: Option<String>,
 }
 
+/// The account a live confirmation link belongs to: what wrong passwords
+/// typed with the link are counted against.
+pub fn verification_account(store: &Store, token: &str) -> Result<Option<String>> {
+    Ok(store.get_email_verification(&hash_token(token.trim()))?.map(|link| link.user_id))
+}
+
 /// Consumes a confirmation link: the address it was sent to becomes the
 /// confirmed address of the account. The link of a sign-up also gives the
 /// account the name and password typed with it.
-pub fn confirm_email(store: &Store, token: &str) -> Result<Confirmed> {
+///
+/// Reading the mailbox is not enough: `password` must be the one the link
+/// stands for, the password typed with that very sign-up, or the password
+/// of the account for a link that only confirms an address. Someone who
+/// signs up with an address they do not read cannot use the link, and the
+/// person who reads it cannot confirm, by picking the wrong message, a
+/// password they did not choose. A wrong password leaves the link as it
+/// was.
+pub fn confirm_email(store: &Store, token: &str, password: &str) -> Result<Confirmed> {
     let invalid =
         || Error::new(memex_core::ErrorKind::NotFound, "error-token-invalid", "this link is no longer valid");
-    let link = store.take_email_verification(&hash_token(token.trim()))?.ok_or_else(invalid)?;
+    let token_hash = hash_token(token.trim());
+    let link = store.get_email_verification(&token_hash)?.ok_or_else(invalid)?;
     let before = store.get_user(&link.user_id)?.ok_or_else(invalid)?;
     let first = !store.is_verified(&before.id)?;
     // An account must not come out of this confirmed and without a password.
@@ -544,6 +559,17 @@ pub fn confirm_email(store: &Store, token: &str) -> Result<Confirmed> {
         && link.credentials.is_none()
         && store.get_password_hash(&before.id)?.as_deref() == Some(NO_PASSWORD_YET)
     {
+        return Err(invalid());
+    }
+    let expected = match &link.credentials {
+        Some(typed) => typed.password_hash.clone(),
+        None => store.get_password_hash(&before.id)?.unwrap_or_default(),
+    };
+    if !verify_password(password, &expected) {
+        return Err(Error::new(memex_core::ErrorKind::Forbidden, "error-credentials", "wrong password"));
+    }
+    // Used or replaced while the password was being checked.
+    if store.take_email_verification(&token_hash)?.as_ref() != Some(&link) {
         return Err(invalid());
     }
     // The address may have been taken by another account since the link
@@ -1197,14 +1223,18 @@ mod tests {
         // of the first sign-up is not touched.
         let (renewed, third) = renew_verification(&store, "ada@x.io").unwrap().unwrap();
         assert_eq!(renewed.name, "Ada L.");
-        assert_eq!(confirm_email(&store, &second).unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, &second, PW).unwrap_err().code, "error-token-invalid");
 
         // Each link confirms what was typed with it: here the last one.
-        let confirmed = confirm_email(&store, &third).unwrap();
+        // The password of another sign-up does not confirm it, and the
+        // link survives the attempt.
+        assert_eq!(confirm_email(&store, &third, PW).unwrap_err().code, "error-credentials");
+        assert_eq!(confirm_email(&store, &third, "").unwrap_err().code, "error-credentials");
+        let confirmed = confirm_email(&store, &third, "another-long-one").unwrap();
         assert_eq!((confirmed.user.id.as_str(), confirmed.previous_email), (user.id.as_str(), None));
-        assert_eq!(confirm_email(&store, &third).unwrap_err().code, "error-token-invalid", "single use");
+        assert_eq!(confirm_email(&store, &third, PW).unwrap_err().code, "error-token-invalid", "single use");
         assert_eq!(
-            confirm_email(&store, &token).unwrap_err().code,
+            confirm_email(&store, &token, PW).unwrap_err().code,
             "error-token-invalid",
             "the other links die with the first one opened"
         );
@@ -1239,7 +1269,7 @@ mod tests {
             panic!()
         };
         store.create_email_verification(&hash_token("old"), &user.id, &user.email, now() - 1).unwrap();
-        assert_eq!(confirm_email(&store, "old").unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, "old", PW).unwrap_err().code, "error-token-invalid");
 
         // Young accounts are kept; confirmed ones are never touched.
         assert_eq!(purge_unverified(&store).unwrap(), 0);
@@ -1260,7 +1290,7 @@ mod tests {
         assert!(login(&store, "ada@x.io", "brand-new-password", "").is_ok());
         // The sign-up link died with the new password: it would have set
         // the one typed at sign-up.
-        assert_eq!(confirm_email(&store, &token).unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, &token, PW).unwrap_err().code, "error-token-invalid");
         assert!(login(&store, "ada@x.io", "brand-new-password", "").is_ok());
         assert!(login(&store, "ada@x.io", PW, "").is_err());
         let _ = user;
@@ -1292,12 +1322,19 @@ mod tests {
             assert_eq!(store.get_password_hash(&account.id).unwrap().as_deref(), Some(""));
             assert_eq!(store.count_users().unwrap(), 2, "one pending account for the address");
 
-            let confirmed = confirm_email(&store, &own).unwrap().user;
+            // Ada picks the wrong message: her password does not confirm
+            // what Mallory typed. Mallory's would, but she has no link.
+            assert_eq!(confirm_email(&store, &other, PW).unwrap_err().code, "error-credentials");
+            assert_eq!(confirm_email(&store, &own, THEIRS).unwrap_err().code, "error-credentials");
+            assert!(!store.is_verified(&account.id).unwrap());
+            assert_eq!(store.get_password_hash(&account.id).unwrap().as_deref(), Some(""));
+
+            let confirmed = confirm_email(&store, &own, PW).unwrap().user;
             assert_eq!((confirmed.name.as_str(), confirmed.locale.as_str()), ("Ada", "fr"));
             assert!(login(&store, "ada@x.io", PW, "").is_ok(), "owner first: {owner_first}");
             assert_eq!(login(&store, "ada@x.io", THEIRS, "").unwrap_err().code, "error-credentials");
             // The other link is dead, and could not change a confirmed account.
-            assert_eq!(confirm_email(&store, &other).unwrap_err().code, "error-token-invalid");
+            assert_eq!(confirm_email(&store, &other, PW).unwrap_err().code, "error-token-invalid");
             assert!(login(&store, "ada@x.io", PW, "").is_ok());
         }
     }
@@ -1309,7 +1346,7 @@ mod tests {
             panic!()
         };
         store.create_email_verification(&hash_token("bare"), &user.id, &user.email, now() + 60).unwrap();
-        assert_eq!(confirm_email(&store, "bare").unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, "bare", PW).unwrap_err().code, "error-token-invalid");
         assert!(!store.is_verified(&user.id).unwrap());
     }
 
@@ -1373,7 +1410,7 @@ mod tests {
             accept_invitation(&store, &token, "ceo@x.io", "Y", "yet-another-password", "en").unwrap();
         let Accepted::Unconfirmed(SignUp::Pending { user: same, token: renewed }) = waiting else { panic!() };
         assert_eq!(same.id, user.id);
-        assert_eq!(confirm_email(&store, &link).unwrap_err().code, "error-token-invalid", "replaced");
+        assert_eq!(confirm_email(&store, &link, PW).unwrap_err().code, "error-token-invalid", "replaced");
 
         // Signing up with that address does not replace what the invited
         // person typed either.
@@ -1382,10 +1419,12 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(confirm_email(&store, &renewed).unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, &renewed, PW).unwrap_err().code, "error-token-invalid");
 
         // Whoever reads the mailbox confirms: the grants arrive then.
-        let confirmed = confirm_email(&store, &again).unwrap().user;
+        assert_eq!(confirm_email(&store, &again, "a-third-password").unwrap_err().code, "error-credentials");
+        assert!(!store.is_verified(&user.id).unwrap());
+        let confirmed = confirm_email(&store, &again, PW).unwrap().user;
         assert_eq!((confirmed.id.as_str(), confirmed.role), (user.id.as_str(), Role::Guest));
         assert_eq!(store.user_grants(&brain.id, &user.id).unwrap(), vec![("Team".to_string(), Level::Read)]);
         assert!(login(&store, "ceo@x.io", PW, "").is_ok(), "the password typed with the invitation");
@@ -1424,13 +1463,13 @@ mod tests {
         let (inv, token) = create_invitation(&store, &owner, new()).unwrap();
         let (a, link) = accept(&token, "a@x.io");
         store.revoke_invitation(&inv.id).unwrap();
-        confirm_email(&store, &link).unwrap();
+        confirm_email(&store, &link, PW).unwrap();
         assert!(store.user_grants(&brain.id, &a.id).unwrap().is_empty());
         // The author lost the folder meanwhile.
         let (_, token) = create_invitation(&store, &owner, new()).unwrap();
         let (b, link) = accept(&token, "b@x.io");
         store.remove_grant(&brain.id, "Team", &owner.id).unwrap();
-        confirm_email(&store, &link).unwrap();
+        confirm_email(&store, &link, PW).unwrap();
         assert!(store.user_grants(&brain.id, &b.id).unwrap().is_empty());
         // A reset link sent to the address confirms it like the other link.
         store.set_grant(&own).unwrap();
@@ -1485,7 +1524,7 @@ mod tests {
         let first = create_password_reset(&store, &admin.id).unwrap();
         let second = create_password_reset(&store, &admin.id).unwrap();
         reset_password(&store, &first, "brand-new-password").unwrap();
-        assert_eq!(confirm_email(&store, &link).unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, &link, PW).unwrap_err().code, "error-token-invalid");
         assert_eq!(store.get_user(&admin.id).unwrap().unwrap().email, "admin@example.test");
         assert!(store.pending_email(&admin.id).unwrap().is_none());
         assert_eq!(peek_password_reset(&store, &second).unwrap_err().code, "error-token-invalid");
@@ -1497,7 +1536,7 @@ mod tests {
             request_email_change(&store, &admin, "mallory@x.io", Some("brand-new-password")).unwrap();
         let reset = create_password_reset(&store, &admin.id).unwrap();
         change_password(&store, &admin, "brand-new-password", "yet-another-password").unwrap();
-        assert_eq!(confirm_email(&store, &link.unwrap()).unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, &link.unwrap(), PW).unwrap_err().code, "error-token-invalid");
         assert_eq!(peek_password_reset(&store, &reset).unwrap_err().code, "error-token-invalid");
     }
 
@@ -1508,7 +1547,7 @@ mod tests {
         let reset = create_password_reset(&store, &admin.id).unwrap();
         let (_, link) = request_email_change(&store, &admin, "new@x.io", Some(PW)).unwrap();
         assert!(peek_password_reset(&store, &reset).is_ok(), "asking changes nothing yet");
-        let confirmed = confirm_email(&store, &link.unwrap()).unwrap();
+        let confirmed = confirm_email(&store, &link.unwrap(), PW).unwrap();
         assert_eq!(confirmed.previous_email.as_deref(), Some("admin@example.test"));
         assert_eq!(peek_password_reset(&store, &reset).unwrap_err().code, "error-token-invalid");
 
@@ -1540,15 +1579,22 @@ mod tests {
         // Someone else takes the address meanwhile: the link is dead.
         let (_, raced) = request_email_change(&store, &admin, "raced@x.io", Some(PW)).unwrap();
         update_profile(&store, &other, "T", "raced@x.io", "en", Some(PW)).unwrap();
-        assert_eq!(confirm_email(&store, &raced.unwrap()).unwrap_err().code, "error-token-invalid");
+        assert_eq!(confirm_email(&store, &raced.unwrap(), PW).unwrap_err().code, "error-token-invalid");
         assert_eq!(
-            confirm_email(&store, &token).unwrap_err().code,
+            confirm_email(&store, &token, PW).unwrap_err().code,
             "error-token-invalid",
             "replaced by a later request"
         );
 
+        // The new address is only taken with the password of the account:
+        // whoever receives the link by mistake cannot hand it over.
         let (_, token) = request_email_change(&store, &admin, "new@x.io", Some(PW)).unwrap();
-        assert_eq!(confirm_email(&store, &token.unwrap()).unwrap().user.email, "new@x.io");
+        let token = token.unwrap();
+        assert_eq!(confirm_email(&store, &token, "nope-nope-nope").unwrap_err().code, "error-credentials");
+        assert_eq!(store.get_user(&admin.id).unwrap().unwrap().email, "admin@example.test");
+        assert_eq!(verification_account(&store, &token).unwrap().as_deref(), Some(admin.id.as_str()));
+        assert_eq!(confirm_email(&store, &token, PW).unwrap().user.email, "new@x.io");
+        assert!(verification_account(&store, &token).unwrap().is_none());
         assert!(login(&store, "new@x.io", PW, "").is_ok());
         assert!(store.pending_email(&admin.id).unwrap().is_none());
     }

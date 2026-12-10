@@ -20,6 +20,8 @@ tracing.workspace = true
 time.workspace = true
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+# Reads the archives of an import; deflate only, through the flate2 already used for exports.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tempfile.workspace = true

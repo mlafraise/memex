@@ -347,22 +347,28 @@ pub fn SignUp() -> impl IntoView {
 }
 
 /// Landing page of a confirmation link. Nothing is confirmed by opening
-/// it: the person presses a button. Mail filters and link previews open
-/// the links of a message on their own, and a confirmation they triggered
-/// would vouch for a sign-up nobody looked at. Once confirmed, the page
-/// sends the person to the sign-in page (or back to the app after a change
-/// of address made while signed in).
+/// it: the person types the password of the account and presses a button.
+/// Mail filters and link previews open the links of a message on their
+/// own, and a confirmation they triggered would vouch for a sign-up nobody
+/// looked at. The password is what tells the person's own sign-up from one
+/// somebody else made with their address. Once confirmed, the page sends
+/// the person to the sign-in page (or back to the app after a change of
+/// address made while signed in).
 #[component]
 pub fn VerifyEmail(token: String) -> impl IntoView {
     let state = app();
     let outcome = RwSignal::new(None::<Result<String, String>>);
+    let password = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let token = StoredValue::new(token);
-    let confirm = move |_| {
+    let confirm = move |e: SubmitEvent| {
+        e.prevent_default();
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
+        error.set(None);
         spawn_local(async move {
             #[derive(serde::Deserialize)]
             struct Confirmed {
@@ -370,7 +376,8 @@ pub fn VerifyEmail(token: String) -> impl IntoView {
                 email: String,
             }
             let path = format!("/auth/verify/{}", util::encode_query(&token.get_value()));
-            match api::post_empty::<Confirmed>(&path).await {
+            let body = json!({ "password": password.get_untracked() });
+            match api::send::<_, Confirmed>("POST", &path, &body).await {
                 Ok(confirmed) => {
                     outcome.set(Some(Ok(confirmed.email)));
                     // Signed in on this device: the profile shows the new address.
@@ -379,7 +386,9 @@ pub fn VerifyEmail(token: String) -> impl IntoView {
                     }
                 }
                 Err(e) if e.is_not_found() => outcome.set(Some(Err(t("ui-verify-failed")))),
-                Err(e) => outcome.set(Some(Err(e.text()))),
+                // The link is still good: the person may type again.
+                Err(e) if e.code == "error-credentials" => error.set(Some(t("ui-verify-wrong-password"))),
+                Err(e) => error.set(Some(e.text())),
             }
             busy.set(false);
         });
@@ -390,19 +399,27 @@ pub fn VerifyEmail(token: String) -> impl IntoView {
         <AuthLayout>
             {move || match outcome.get() {
                 None => view! {
-                    <div class="form" data-screen="verify">
+                    <form class="form" data-screen="verify" on:submit=confirm>
                         <h1>{tr("ui-verify-title")}</h1>
                         <p class="muted">{move || ta("ui-verify-hint", &[("instance", &state.instance_name())])}</p>
+                        <Field
+                            label="ui-password"
+                            value=password
+                            kind="password"
+                            autocomplete="current-password"
+                            name="password"
+                            required=true
+                        />
+                        <FormError error=error />
                         <button
                             class="btn primary block"
-                            type="button"
+                            type="submit"
                             data-action="confirm-email"
                             disabled=move || busy.get()
-                            on:click=confirm
                         >
                             {tr("ui-verify-confirm")}
                         </button>
-                    </div>
+                    </form>
                 }
                     .into_any(),
                 Some(Ok(address)) => view! {

@@ -404,6 +404,19 @@ impl Store {
         })
     }
 
+    /// What a confirmation link confirms, without consuming it. `None` when
+    /// it is unknown, used or expired.
+    pub fn get_email_verification(&self, token_hash: &str) -> Result<Option<EmailVerification>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM email_verifications WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, memex_core::now()],
+                email_verification_from,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
     /// Atomically consumes a confirmation link and returns what it
     /// confirms. `None` when it is unknown, used or expired.
     pub fn take_email_verification(&self, token_hash: &str) -> Result<Option<EmailVerification>> {

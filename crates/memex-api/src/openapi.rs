@@ -64,7 +64,7 @@ pub const OPS: &[Op] = &[
     op("POST", "/auth/logout", "session", Public, "Closes the session."),
     op("POST", "/auth/register", "session", Public, "Signs up, where the instance lets anyone do so."),
     op("POST", "/auth/verify/resend", "session", Public, "Sends the confirmation link of a sign-up again."),
-    op("POST", "/auth/verify/{token}", "session", Public, "Confirms the e-mail address of an account."),
+    op("POST", "/auth/verify/{token}", "session", Public, "Confirms the e-mail address of an account, with the password the link stands for."),
     op("GET", "/me", "account", Person, "The signed-in account."),
     op("PATCH", "/me", "account", Person, "Changes the name, address or preferences of the account."),
     op("DELETE", "/me", "account", Person, "Deletes the account."),
@@ -119,6 +119,7 @@ pub const OPS: &[Op] = &[
     op("POST", "/brains/{brain}/archive", "notes", Notes, "Archives notes, or restores them."),
     op("POST", "/brains/{brain}/archive/passage", "notes", Notes, "Archives a passage of a note, or restores it."),
     op("POST", "/brains/{brain}/supersede", "notes", Notes, "Marks a note as replaced by another."),
+    op("POST", "/brains/{brain}/pin", "notes", Notes, "Pins notes, or unpins them."),
     op("GET", "/brains/{brain}/to-sort", "notes", Notes, "Notes left alone for long."),
     op("GET", "/brains/{brain}/grants", "sharing", Notes, "Who a brain is shared with (its owner)."),
     op("PUT", "/brains/{brain}/grants", "sharing", Notes, "Shares a folder with an account (its owner)."),
@@ -127,6 +128,24 @@ pub const OPS: &[Op] = &[
     op("DELETE", "/brains/{brain}/shares/{id}", "sharing", Notes, "Cancels a waiting share."),
     op("GET", "/brains/{brain}/export", "notes", Notes, "The files the caller can read, as a .tar.gz archive."),
     op("POST", "/brains/{brain}/encrypt", "brains", Notes, "Encrypts a brain, for good (its owner, in person)."),
+    op(
+        "POST",
+        "/imports",
+        "import",
+        Notes,
+        "Opens an import of existing notes, into a new brain or a folder; given the list of the files, answers with those to send.",
+    ),
+    op("GET", "/imports/{id}", "import", Notes, "The progress of an import and, once it is over, its report."),
+    op("DELETE", "/imports/{id}", "import", Notes, "Gives an import up; what it wrote stays."),
+    op("PUT", "/imports/{id}/files/{index}", "import", Notes, "Sends one file of the list (raw body, 50 MB at most)."),
+    op(
+        "POST",
+        "/imports/{id}/zip",
+        "import",
+        Notes,
+        "Sends a .zip archive as the raw body, imports it and closes the import.",
+    ),
+    op("POST", "/imports/{id}/finish", "import", Notes, "Writes what is left, closes the import and answers with the report."),
     op("GET", "/admin/settings", "administration", Admin, "The settings of the instance."),
     op("PATCH", "/admin/settings", "administration", Admin, "Changes settings of the instance."),
     op("GET", "/admin/audit", "administration", Admin, "The audit log."),
@@ -279,6 +298,30 @@ fn details(method: &str, path: &str) -> (Option<Value>, Vec<Value>) {
             ],
         ),
         ("PUT", "/brains/{brain}/files/{*path}") => (Some(Value::Null), vec![]),
+        ("POST", "/imports") => (
+            Some(json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Name of the source: the folder, or the archive without `.zip`. The new brain, or the folder made in the existing one, is named after it." },
+                    "brain": { "type": "string", "description": "Id or address of the brain to import into; a new brain when absent." },
+                    "folder": { "type": "string", "description": "A folder of that brain; its root when absent." },
+                    "files": {
+                        "type": "array",
+                        "description": "What the source holds, paths relative to it. Absent when an archive follows.",
+                        "items": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": { "path": string(), "size": { "type": "integer" } }
+                        }
+                    },
+                    "hidden": { "type": "integer", "description": "Hidden files already left out of `files`, for the report." }
+                }
+            })),
+            vec![],
+        ),
+        ("PUT", "/imports/{id}/files/{index}") | ("POST", "/imports/{id}/zip") => (Some(Value::Null), vec![]),
+        ("POST", "/imports/{id}/finish") => (None, vec![]),
         ("POST" | "PUT" | "PATCH", _) => (Some(json!({ "type": "object" })), vec![]),
         _ => (None, vec![]),
     }
@@ -476,6 +519,7 @@ mod tests {
         for (source, function) in [
             (include_str!("routes/accounts.rs"), "routes"),
             (include_str!("routes/brains.rs"), "routes"),
+            (include_str!("routes/import.rs"), "routes"),
             (include_str!("routes/admin.rs"), "routes"),
             (include_str!("routes/semantic.rs"), "routes"),
             (include_str!("routes/sync.rs"), "routes"),

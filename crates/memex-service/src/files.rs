@@ -26,6 +26,9 @@ pub struct TreeEntry {
     /// The note is archived, or replaced by another note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// The note is pinned: it must never be forgotten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -304,6 +307,11 @@ impl Service {
                 return;
             }
         };
+        // Many new files at once (an import): one commit of the index for
+        // all of them instead of one each.
+        if ops.len() > 1 && self.index_puts(brain, &index, ops) {
+            return;
+        }
         for op in ops {
             let path = op.path().as_str();
             let result = match op {
@@ -347,6 +355,7 @@ impl Service {
             level: access.level(path),
             restricted: granted.contains(path) && access.can_read(path),
             archived: false,
+            pinned: false,
         };
         for d in vault.scan()?.into_iter().filter(|e| e.is_dir) {
             if access.can_see_dir(&d.path) {
@@ -354,6 +363,7 @@ impl Service {
             }
         }
         let archived = self.archived_notes(&brain)?;
+        let pinned = self.pinned_notes(&brain)?;
         for f in self.store.list_files(&brain.id)? {
             if !access.can_read(&f.path) {
                 continue;
@@ -377,6 +387,7 @@ impl Service {
                     updated_by: f.updated_by,
                     restricted: false,
                     archived: archived.contains(&f.path),
+                    pinned: pinned.contains(&f.path),
                     path: f.path,
                 },
             );
@@ -897,6 +908,11 @@ impl Service {
     /// Deletes a file, or a folder and everything in it. With `if_match`, a
     /// file is only deleted if it still has that hash. Returns the number of
     /// files deleted.
+    ///
+    /// A pinned note is not deleted until it is unpinned, and neither is a
+    /// folder holding one. A deletion arriving through sync is let through:
+    /// a device that renamed a note pushes it as a deletion and a creation,
+    /// and refusing the first half would leave the note in both places.
     pub fn delete(&self, p: &Principal, brain_id: &str, path: &str, if_match: Option<&str>) -> Result<usize> {
         let (brain, access) = self.open_brain(p, brain_id)?;
         // Held from the first look at the file to the end of the change:
@@ -911,6 +927,21 @@ impl Service {
             return Err(forbidden_or_missing(&access, &path));
         }
         let vault = self.vault(&brain)?;
+        if p.via != memex_core::Via::Sync {
+            // From the pinned set of the brain: no note is read for this.
+            let pinned = self.pinned_notes(&brain)?;
+            let held = pinned
+                .iter()
+                .filter(|note| {
+                    note.as_str() == path.as_str() || crate::archive::in_folder(path.as_str(), note)
+                })
+                // One the caller cannot read is not named: the rights refuse below.
+                .filter(|note| access.can_read(note))
+                .min();
+            if let Some(note) = held {
+                return Err(crate::archive::pinned_refusal(note, "deleted"));
+            }
+        }
         if let Some(meta) = self.store.get_file(&brain.id, path.as_str())? {
             if let Some(expected) = if_match {
                 if meta.hash != expected {

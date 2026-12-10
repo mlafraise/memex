@@ -53,6 +53,7 @@ pub fn app(state: AppState) -> Router {
     let api = Router::new()
         .merge(routes::accounts::routes())
         .merge(routes::brains::routes())
+        .merge(routes::import::routes())
         .merge(routes::admin::routes())
         .merge(routes::semantic::routes())
         .merge(routes::sync::routes())

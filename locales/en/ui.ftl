@@ -611,7 +611,8 @@ ui-signup-sent = We sent a link to { $email }. Open it to confirm your address, 
 ui-verify-resend = Send the link again
 ui-verify-resent = If an account is waiting for this address, a new link is on its way.
 ui-verify-title = Confirm your address
-ui-verify-hint = Press the button to confirm this e-mail address for your account on { $instance }. If you did not ask for it, close this page: nothing will happen.
+ui-verify-hint = Type the password of your account on { $instance } (the one you chose when you signed up), then press the button to confirm this e-mail address. If you did not ask for it, close this page: nothing will happen.
+ui-verify-wrong-password = Wrong password. Type the one you chose for this account.
 ui-verify-confirm = Confirm my address
 ui-verify-done-title = Your address is confirmed
 ui-verify-done = { $email } is confirmed. You can sign in with it.
@@ -682,6 +683,12 @@ ui-admin-private-brains-hint = Anyone can sign up on this instance, so being an 
 ui-admin-remove-brain-address = Address of the brain, or a link to it
 ui-admin-remove-brain-hint = To remove content that must not be hosted here, you can delete a brain without opening it. Its files go to the trash folder of the server.
 ui-admin-remove-brain-confirm = The brain “{ $address }” and its files will be deleted for everyone. This cannot be undone from here.
+ui-admin-instance-brains = All brains of this instance
+ui-admin-instance-brains-hint = Every brain hosted here and whose it is. “Private” marks a brain created while sign-ups were open, or by an account created then: administrators see its name and its owners, never its content. Only the brains you can open are links.
+ui-admin-instance-brains-none = No brain yet.
+ui-admin-brain-owners = Owners
+ui-admin-brain-private = Private
+ui-admin-brain-private-hint = Created while sign-ups were open, or by an account created then: administrators see its name and its owners, never its content.
 ui-registration-admins-hint = While sign-ups are open, administrators do not see other people's brains, and closing them gives that access back at once. The change is written to the audit log.
 
 ui-connect-mode-hint = Choose where your notes live. With a server, they are kept there, with a copy on this device that stays readable offline. In Local mode they exist on this device only.
@@ -897,6 +904,12 @@ ui-to-sort-more = { $n ->
 }
 ui-select-all = Select all
 ui-archive-selected = Archive the selection ({ $n })
+ui-pin = Pin
+ui-unpin = Unpin
+ui-pinned = Pinned
+ui-pinned-hint = Pinned: never proposed for sorting, and not archived until someone unpins it.
+ui-toast-pinned = Note pinned. It will not be proposed for sorting or archived.
+ui-toast-unpinned = Note unpinned.
 ui-via-api = API key
 ui-login-link-ready = Continue to sign in.
 ui-login-link-continue = Continue
@@ -922,3 +935,68 @@ ui-scope-webhooks-manage = manage webhooks
 ui-scope-other = other
 ui-not-in-frame = This page cannot be used inside another site.
 ui-not-in-frame-open = Open Memex
+
+# --- Import of existing notes ---
+ui-import = Import notes…
+ui-import-here = Import here…
+ui-import-title = Import existing notes
+ui-import-intro = Bring in an Obsidian vault, a folder of Markdown files or a Notion export. The original is only read: nothing in it is changed or moved.
+ui-import-to = Import into
+ui-import-to-new = A new brain, named after the folder or the archive
+ui-import-to-here = “{ $folder }”, in a new folder named after the source
+ui-import-choose-folder = Choose a folder…
+ui-import-choose-zip = Choose a .zip file…
+ui-import-drop = You can also drop a .zip file here.
+ui-import-path = Folder on this computer
+ui-import-path-hint = The full path of a folder, or of a .zip file.
+ui-import-selected-folder = { $n ->
+        [one] “{ $name }”: { $n } file
+       *[other] “{ $name }”: { $n } files
+    }
+ui-import-selected-zip = “{ $name }” ({ $size } MB)
+ui-import-limits = At most 50,000 files and 2 GB in all, 50 MB per file. Hidden files and folders (.obsidian, .git, .trash…) are left out, and nothing that already exists is replaced.
+ui-import-start = Import
+ui-import-sending = Sending the files: { $done } of { $total }
+ui-import-sending-zip = Sending the archive…
+ui-import-writing = Importing: { $done } of { $total }
+ui-import-preparing = Reading the source…
+ui-import-keep-open = Keep this window open until the import is over.
+ui-import-done = { $n ->
+        [one] { $n } file imported into “{ $brain }”.
+       *[other] { $n } files imported into “{ $brain }”.
+    }
+ui-import-failed = The import stopped: { $reason }
+ui-import-partial = What was imported before that stays in the brain.
+ui-import-renamed = { $n ->
+        [one] { $n } file imported under another name
+       *[other] { $n } files imported under another name
+    }
+ui-import-renamed-why = Names cannot hold : ? * " < > | or end with a dot: these characters became “-”, and two files never get the same name.
+ui-import-skipped = { $n ->
+        [one] { $n } file left out
+       *[other] { $n } files left out
+    }
+ui-import-links-rewritten = { $n ->
+        [one] { $n } link now points to the new name of its note.
+       *[other] { $n } links now point to the new names of their notes.
+    }
+ui-import-links-left = { $n ->
+        [one] { $n } link to a renamed note could not be rewritten with certainty and was left as written, in:
+       *[other] { $n } links to renamed notes could not be rewritten with certainty and were left as written, in:
+    }
+ui-import-notion = This is a Notion export: the identifiers at the end of the names were removed, and the links follow.
+ui-import-truncated = Only the first items of each list are shown.
+ui-import-open = Open
+ui-import-reason-hidden = hidden files and folders
+ui-import-reason-system = files of the system or of an editor
+ui-import-reason-unsafe-path = a path that leaves the imported folder
+ui-import-reason-symlink = a symbolic link
+ui-import-reason-encrypted = protected by a password
+ui-import-reason-too-large = over 50 MB
+ui-import-reason-invalid-name = no valid name could be made
+ui-import-reason-exists = this name is already taken in the brain
+ui-import-reason-identical = already in the brain, identical
+ui-import-reason-forbidden = you cannot write there
+ui-import-reason-unreadable = could not be read
+ui-import-reason-not-received = was not sent
+ui-import-reason-other = left out

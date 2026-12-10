@@ -10,11 +10,11 @@
 # same server; parts that need a backend which is not there are reported as
 # "skipped: backend not available". The `local` suite (Local mode of the
 # apps, on the test double), the `hosted` suite (open registration,
-# quotas, sharing by e-mail), the `forgetting` suite (archiving) and the
-# `encryption` suite (encrypted brains) then each run against a server of
-# their own. The `integrations` suite (API keys, login links, Memex in a
-# frame of another site) runs last, against a server whose configuration
-# turns those on.
+# quotas, sharing by e-mail), the `forgetting` suite (archiving), the
+# `encryption` suite (encrypted brains) and the `import` suite (importing
+# existing notes) then each run against a server of their own. The
+# `integrations` suite (API keys, login links, Memex in a frame of another
+# site) runs last, against a server whose configuration turns those on.
 #
 # Each server is fresh, on a free port, with a temporary data directory;
 # the setup key is read from the server log.
@@ -120,6 +120,15 @@ for lang in $LANGS; do
   # Encrypted brains change an instance setting and what is on disk.
   start_server
   if ! BASE="http://127.0.0.1:$port" SETUP_KEY="$key" UI_LANG="$lang" WORK="$work" node "$HERE/encryption.js"; then
+    status=1
+    echo "-- server log (tail) --" >&2
+    tail -n 30 "$work/server.log" >&2
+  fi
+  stop_server
+
+  # Importing existing notes starts with no brain at all.
+  start_server
+  if ! BASE="http://127.0.0.1:$port" SETUP_KEY="$key" UI_LANG="$lang" WORK="$work" node "$HERE/import.js"; then
     status=1
     echo "-- server log (tail) --" >&2
     tail -n 30 "$work/server.log" >&2

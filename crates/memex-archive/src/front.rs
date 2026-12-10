@@ -1,4 +1,4 @@
-//! The two front matter keys of a note: `archived` and `superseded_by`.
+//! The front matter keys of a note: `archived`, `superseded_by` and `pinned`.
 //!
 //! This is not a YAML parser. It reads and rewrites top-level `key: value`
 //! lines of the block between the leading `---` and the next `---` (or
@@ -6,6 +6,7 @@
 
 const ARCHIVED: &str = "archived";
 const SUPERSEDED_BY: &str = "superseded_by";
+const PINNED: &str = "pinned";
 
 /// What the front matter of a note says about its place in the brain.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -15,6 +16,9 @@ pub struct NoteState {
     /// Link target of `superseded_by`, as written (`Folder/Note`, without
     /// brackets, alias or heading): the note that replaces this one.
     pub superseded_by: Option<String>,
+    /// `pinned: true`: the note must never be forgotten. It is not proposed
+    /// for sorting and cannot be archived or replaced until unpinned.
+    pub pinned: bool,
 }
 
 impl NoteState {
@@ -104,11 +108,13 @@ pub fn wiki_target(value: &str) -> Option<String> {
 /// Reads the state of a note from its front matter.
 pub fn note_state(text: &str) -> NoteState {
     let Some(block) = block(text) else { return NoteState::default() };
-    let archived = find(text, &block, ARCHIVED).is_some_and(|(_, value)| {
-        matches!(unquote(value).to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
-    });
+    let flag = |key| {
+        find(text, &block, key).is_some_and(|(_, value)| {
+            matches!(unquote(value).to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
+        })
+    };
     let superseded_by = find(text, &block, SUPERSEDED_BY).and_then(|(_, value)| wiki_target(value));
-    NoteState { archived, superseded_by }
+    NoteState { archived: flag(ARCHIVED), superseded_by, pinned: flag(PINNED) }
 }
 
 fn newline(text: &str) -> &'static str {
@@ -154,6 +160,11 @@ fn set_key(text: &str, key: &str, value: Option<&str>) -> String {
 /// `text` with `archived: true` set or removed.
 pub fn set_archived(text: &str, archived: bool) -> String {
     set_key(text, ARCHIVED, archived.then_some("true"))
+}
+
+/// `text` with `pinned: true` set or removed.
+pub fn set_pinned(text: &str, pinned: bool) -> String {
+    set_key(text, PINNED, pinned.then_some("true"))
 }
 
 /// `text` with `superseded_by` pointing at `target` (a path of the brain,

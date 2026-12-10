@@ -34,10 +34,15 @@ user's rights — never more.
 - **A memory that forgets gently.** Archive a note or a few lines of it, or
   say which note replaces it: outdated content leaves search and what AIs
   read, and stays in the file, restorable. Nothing is archived or deleted
-  automatically. Search can be limited to a folder.
+  automatically, and a note you pin is never proposed for sorting,
+  archived or deleted, by you or by an AI, until you unpin it. Search can be limited to a folder.
 - **Made to be embedded.** Scoped API keys, one-time login links, framing by
   the sites you list, an embedded mode, a change feed, signed webhooks and
   an OpenAPI description. All off until you turn them on.
+- **Bring your notes.** Import an Obsidian vault, a folder of Markdown
+  files or a Notion export in one go, from the browser or the desktop app:
+  nothing is overwritten, and a report says what came in, what was renamed
+  and what was left out. See [Importing existing notes](docs/import.md).
 - **English and French** out of the box, built to take more languages.
 
 - **Apps that work offline.** The desktop app (Linux, macOS, Windows) keeps a

@@ -80,6 +80,11 @@ pub enum Modal {
         path: String,
     },
     NewBrain,
+    /// Import existing notes; `into`: the folder of the current brain the
+    /// dialog was opened on, if any.
+    Import {
+        into: Option<String>,
+    },
     /// Encrypt the clear brain `slug`.
     EncryptBrain {
         slug: String,
@@ -819,6 +824,27 @@ impl AppState {
                 Ok(()) => {
                     let key = if archived { "ui-toast-archived" } else { "ui-toast-restored" };
                     this.success(crate::i18n::tua(key, &[("n", &count)]));
+                    this.load_tree().await;
+                }
+                Err(e) => this.error(&e),
+            }
+        });
+    }
+
+    /// Pins notes or unpins them, as one entry of the history.
+    pub fn pin_notes(&self, paths: Vec<String>, pinned: bool) {
+        let this = *self;
+        let slug = self.slug.get_untracked();
+        spawn_local(async move {
+            let body = serde_json::json!({ "paths": paths, "pinned": pinned });
+            let url = format!("/brains/{}/pin", crate::logic::paths::encode_segment(&slug));
+            match api::exec("POST", &url, Some(&body)).await {
+                Ok(()) => {
+                    this.success(crate::i18n::tu(if pinned {
+                        "ui-toast-pinned"
+                    } else {
+                        "ui-toast-unpinned"
+                    }));
                     this.load_tree().await;
                 }
                 Err(e) => this.error(&e),

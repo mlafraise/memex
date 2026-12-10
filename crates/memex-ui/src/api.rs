@@ -272,3 +272,13 @@ pub async fn get_absolute<T: DeserializeOwned>(path: &str) -> Result<T, ApiError
     }
     parse(res).await
 }
+
+/// Sends a raw body (a file, as it is) and parses a JSON answer.
+pub async fn send_body<T: DeserializeOwned>(method: &str, path: &str, body: JsValue) -> Result<T, ApiError> {
+    let req = spaced(builder(method, path)).header("content-type", "application/octet-stream").body(body);
+    let res = match req {
+        Ok(req) => req.send().await,
+        Err(e) => Err(e),
+    };
+    parse(check(res).await?).await
+}

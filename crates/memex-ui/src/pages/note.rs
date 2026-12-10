@@ -579,6 +579,10 @@ pub fn NoteView(path: String) -> impl IntoView {
         let from = path.get_value();
         resolver.get().resolve(&from, wikilink::split_heading(&target).0).filter(|found| *found != from)
     });
+    // As the tree says, so that the mark here and the one there agree.
+    let pinned = Memo::new(move |_| {
+        state.tree.with(|entries| entries.iter().any(|e| e.pinned && e.path == path.get_value()))
+    });
     let archive_selection = RwSignal::new(0u32);
 
     // After rendering, honor `[[note#heading]]`.
@@ -615,6 +619,9 @@ pub fn NoteView(path: String) -> impl IntoView {
                             }
                         }}
                     </span>
+                    <Show when=move || pinned.get() && load.get() == Load::Ready>
+                        <span class="pill neutral" data-badge="pinned" title=tr("ui-pinned-hint")>{icon("pin")}{tr("ui-pinned")}</span>
+                    </Show>
                     <Show when=move || editing.get() && load.get() == Load::Ready>
                         <button
                             class="icon-btn"

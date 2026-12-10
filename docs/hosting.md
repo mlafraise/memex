@@ -64,14 +64,19 @@ registration needs an e-mail channel (SMTP or Resend, see
    cannot sign in. "Send the link again" is on the sign-in page. A mailbox
    receives at most 3 confirmation messages an hour, sign-ups and "send
    the link again" together.
-4. The link opens a page with one button, **Confirm my address**. Pressing
-   it confirms the address; merely opening the link (as mail filters do)
-   confirms nothing. The person then signs in with their password.
+4. The link opens a page that asks for the password chosen at sign-up,
+   with one button, **Confirm my address**. The address is confirmed when
+   the password is the one typed with that sign-up; merely opening the
+   link (as mail filters do) confirms nothing. The person then signs in
+   with their password.
 
-A link confirms the name and password typed with it. If two people sign up
-with the same unconfirmed address, each sign-up has its own link and none
-replaces the other: the account takes the password that came with the link
-that is used first, and the other links stop working.
+A link confirms the name and password typed with it, and only for someone
+who types that password. If two people sign up with the same unconfirmed
+address, each sign-up has its own link and none replaces the other: the
+account takes the password that came with the link that is used first, and
+the other links stop working. The person who reads the mailbox cannot
+confirm the other person's sign-up by mistake, since that link refuses
+their password. Wrong passwords are counted like failed sign-ins.
 
 Protections against abuse:
 
@@ -141,12 +146,14 @@ While `registration` is `open`:
   page, where the address is confirmed.
 - **An invited account confirms its address too.** Accepting an invitation
   answers "check your inbox": the account can sign in, and receives the
-  folders of the invitation, once the link sent to its address was used.
+  folders of the invitation, once the link sent to its address was used
+  with the password chosen when accepting.
   Only a person who comes with the invitation the instance itself e-mailed
   to them, and keeps that address, is signed in at once. Whether the
   address typed already has an account is told to that address only.
 - **A new e-mail address must be confirmed** before it replaces the old
-  one, with the same answer whether or not the address is taken.
+  one, with the same answer whether or not the address is taken. The link
+  sent to the new address asks for the password of the account.
 - **The address of a brain cannot be guessed.** A member's brain gets a
   random suffix (`notes-3fa9c1`), so a name already in use says nothing.
 - **Administrators do not see other people's brains** (next section).
@@ -235,6 +242,11 @@ name and its owners, nothing of its content:
 `GET /api/v1/admin/brains` lists every brain of the instance that way
 (`private: true` on those the role does not open), which is enough to
 know what the instance hosts and whom to write to, and to delete a brain.
+In the app, **Administration → Brains** shows that list under "All brains
+of this instance": the name and the owners (name and e-mail address) of
+each brain, with a **Private** badge on those the role does not open. A
+name is a link only when the administrator can open the brain; while
+sign-ups are open that is their own brains and those shared with them.
 
 ## Sharing with teammates
 

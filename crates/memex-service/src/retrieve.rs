@@ -207,6 +207,9 @@ pub struct Passage {
     /// includes archived notes returns.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// True for a pinned note: one the user asked never to forget.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Answer of [`Service::retrieve`].
@@ -492,7 +495,8 @@ impl Service {
         // for a note found by its words: the vectors know the visible text
         // alone, and their ranges are counted in it.
         let whole = include_archived && candidate.matched != MatchKind::Semantic;
-        let archived = include_archived && memex_archive::note_state(&text).shelved();
+        let state = memex_archive::note_state(&text);
+        let archived = include_archived && state.shelved();
         let text = if whole { text } else { crate::archive::searchable_text(&candidate.path, text) };
         let text = &text[..floor_boundary(&text, MAX_TEXT_BYTES)];
         let title = links::title_of(&candidate.path, text);
@@ -515,6 +519,8 @@ impl Service {
             links: Vec::new(),
             title,
             archived,
+            // Front matter means nothing in a file that is not a note.
+            pinned: state.pinned && candidate.path.to_ascii_lowercase().ends_with(".md"),
         })
     }
 

@@ -8,6 +8,7 @@ pub mod feedback;
 pub mod frontmatter;
 pub mod fuzzy;
 pub mod graph;
+pub mod import;
 pub mod markdown;
 pub mod paths;
 pub mod search;

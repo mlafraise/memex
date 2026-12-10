@@ -37,3 +37,5 @@ tokio-tungstenite = "0.26"
 futures-util = "0.3"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+# Builds the archives the import tests send.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

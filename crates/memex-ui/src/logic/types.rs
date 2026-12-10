@@ -290,6 +290,9 @@ pub struct TreeEntry {
     /// A note that is archived or replaced by another.
     #[serde(default)]
     pub archived: bool,
+    /// A pinned note: one that must never be forgotten.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// A note proposed for sorting (`GET /brains/{brain}/to-sort`).
@@ -832,6 +835,33 @@ pub struct AuditEntry {
     pub target: String,
     #[serde(default)]
     pub detail: String,
+}
+
+/// A brain of the instance as an administrator is told of it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct InstanceBrain {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub owners: Vec<BrainOwner>,
+    /// The administrator role does not open it.
+    #[serde(default)]
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct BrainOwner {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct InstanceBrains {
+    #[serde(default)]
+    pub brains: Vec<InstanceBrain>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]

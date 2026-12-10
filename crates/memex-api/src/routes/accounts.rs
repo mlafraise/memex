@@ -340,12 +340,38 @@ async fn resend_verification(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The button of the page a confirmation link leads to: the address is
-/// confirmed. Nobody is signed in by it; the password typed with the link
-/// is still needed. A `POST`, so that a program that merely follows the
-/// links of a message confirms nothing.
-async fn verify_email(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<Json<Value>> {
-    let confirmed = state.run(move |svc| accounts::confirm_email(&svc.store, &token)).await?;
+#[derive(Deserialize)]
+struct VerifyBody {
+    /// The password the link stands for: the one typed with the sign-up it
+    /// was sent for, or the password of the account.
+    #[serde(default)]
+    password: String,
+}
+
+/// The form of the page a confirmation link leads to: the address is
+/// confirmed when the password typed there is the one the link stands
+/// for. Nobody is signed in by it. A `POST`, so that a program that merely
+/// follows the links of a message confirms nothing.
+///
+/// The link must not be a place to guess a password from: wrong passwords
+/// are counted per account with the budget of failed sign-ins. A link that
+/// does not exist answers as it always did, whatever is typed.
+async fn verify_email(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Json(b): Json<VerifyBody>,
+) -> ApiResult<Json<Value>> {
+    let link = token.clone();
+    let account = state.run(move |svc| accounts::verification_account(&svc.store, &link)).await?;
+    let check = match account {
+        Some(id) => Some(PasswordCheck::take(&state, format!("verify:{id}")).ok_or_else(rate_limited)?),
+        None => None,
+    };
+    let outcome = state.run(move |svc| accounts::confirm_email(&svc.store, &token, &b.password)).await;
+    if let Some(check) = check {
+        check.settle(&state, &outcome);
+    }
+    let confirmed = outcome?;
     let user = confirmed.user;
     // Folders shared with this address while it had no account are now theirs.
     state.tell_people_around(&user.id).await;
@@ -376,25 +402,32 @@ fn tell_previous_address(
     });
 }
 
-/// One request that proves itself with the current password of the
-/// account, counted until its outcome is known.
+/// One request that proves itself with a password (the current password
+/// of the account, or the one a confirmation link stands for), counted
+/// until its outcome is known.
 struct PasswordCheck {
     key: String,
     taken: Instant,
 }
 
 impl PasswordCheck {
+    /// Counts one attempt under `key`, with the budget of failed sign-ins.
+    /// `None` once it is spent.
+    fn take(state: &AppState, key: String) -> Option<Self> {
+        let limits = admin::login_limits(&state.svc.store);
+        let window = Duration::from_secs(limits.window_minutes as u64 * 60);
+        let taken = state.login_limiter.take(&key, limits.account_attempts as usize, window)?;
+        Some(PasswordCheck { key, taken })
+    }
+
     /// Counts a request that re-confirms the password of a signed-in
     /// account. A session must not be a place to guess the password from:
     /// wrong passwords are counted per account with the budget of failed
     /// sign-ins, and once it is spent the answer is 429 and the session
     /// that asked is closed.
     async fn begin(state: &AppState, headers: &HeaderMap, caller: &Caller) -> Result<Self, Response> {
-        let limits = admin::login_limits(&state.svc.store);
-        let window = Duration::from_secs(limits.window_minutes as u64 * 60);
-        let key = format!("password:{}", caller.user.id);
-        if let Some(taken) = state.login_limiter.take(&key, limits.account_attempts as usize, window) {
-            return Ok(PasswordCheck { key, taken });
+        if let Some(check) = Self::take(state, format!("password:{}", caller.user.id)) {
+            return Ok(check);
         }
         if let Some(session) = caller.session.clone() {
             // Best effort: the answer is a refusal either way.

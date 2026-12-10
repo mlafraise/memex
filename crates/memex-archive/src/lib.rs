@@ -6,7 +6,8 @@
 //!
 //! - A whole note is archived by the front matter key `archived: true`, and
 //!   replaced by another note with `superseded_by: "[[Other note]]"` (see
-//!   [`NoteState`]).
+//!   [`NoteState`]). The opposite gesture is the key `pinned: true`: a note
+//!   that must never be forgotten.
 //! - A passage of a note is archived by two marker lines around it, both
 //!   HTML comments, which Markdown renderers do not show:
 //!
@@ -25,7 +26,7 @@
 mod front;
 mod passages;
 
-pub use front::{note_state, set_archived, set_superseded_by, wiki_target, NoteState};
+pub use front::{note_state, set_archived, set_pinned, set_superseded_by, wiki_target, NoteState};
 pub use passages::{
     archive_bytes, archive_lines, line_of, missing_passages, passages, restore_all, restore_at, visible,
     Passage, RangeError, END_MARKER, START_MARKER,

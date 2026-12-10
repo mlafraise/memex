@@ -673,6 +673,8 @@ fn BrainsAdmin() -> impl IntoView {
     // An administrator who does not see other people's brains can still
     // remove one, named by its address.
     let removes_unseen = state.me_untracked().map(|m| m.user.is_admin() && m.brains_private).unwrap_or(false);
+    let lists_instance =
+        !state.is_local() && state.me_untracked().map(|m| m.user.is_admin()).unwrap_or(false);
     let address = RwSignal::new(String::new());
     let removing = RwSignal::new(None::<String>);
     let ask_remove = move |e: SubmitEvent| {
@@ -788,6 +790,7 @@ fn BrainsAdmin() -> impl IntoView {
                 </table>
             </div>
         </div>
+        {lists_instance.then(|| view! { <InstanceBrainsPanel /> })}
         {removes_unseen.then(|| view! {
             <div class="panel" data-panel="remove-brain">
                 <h2>{tr("ui-admin-private-brains")}</h2>
@@ -849,6 +852,63 @@ fn BrainsAdmin() -> impl IntoView {
                 </form>
             </Dialog>
         </Show>
+    }
+}
+
+/// Every brain the instance hosts, for its administrators: name and
+/// owners. Only the brains the server lets the caller open are links.
+#[component]
+fn InstanceBrainsPanel() -> impl IntoView {
+    let state = app();
+    let list = RwSignal::new(None::<Result<Vec<InstanceBrain>, String>>);
+    Effect::new(move |_| {
+        // The brains the caller opens change with the instance's.
+        state.brains.track();
+        spawn_local(async move {
+            let res = api::get::<InstanceBrains>("/admin/brains").await;
+            list.set(Some(res.map(|b| b.brains).map_err(|e| e.text())));
+        });
+    });
+    view! {
+        <div class="panel" data-panel="instance-brains">
+            <h2>{tr("ui-admin-instance-brains")}</h2>
+            <p class="muted">{tr("ui-admin-instance-brains-hint")}</p>
+            {move || match list.get() {
+                None => view! { <Skeleton lines=3 /> }.into_any(),
+                Some(Err(e)) => view! { <p class="form-error" role="alert">{e}</p> }.into_any(),
+                Some(Ok(brains)) if brains.is_empty() => view! { <p class="info-empty">{tr("ui-admin-instance-brains-none")}</p> }.into_any(),
+                Some(Ok(brains)) => view! {
+                    <div class="table-wrap">
+                        <table class="table" data-table="instance-brains">
+                            <thead><tr><th>{tr("ui-name")}</th><th>{tr("ui-admin-brain-owners")}</th><th></th></tr></thead>
+                            <tbody>
+                                {brains.into_iter().map(|b| {
+                                    // What the caller may open is what the server lists for them.
+                                    let open = state.brains.with(|mine| mine.iter().find(|m| m.id == b.id).map(|m| m.slug.clone()));
+                                    view! {
+                                        <tr data-instance-brain=b.id.clone()>
+                                            <td>{match open {
+                                                Some(slug) => view! { <a href=crate::state::url_for(&slug, "")>{b.name.clone()}</a> }.into_any(),
+                                                None => view! { <span>{b.name.clone()}</span> }.into_any(),
+                                            }}</td>
+                                            <td data-cell="owners">
+                                                {b.owners.iter().map(|o| view! {
+                                                    <div>{o.name.clone()} <span class="muted">" · " {o.email.clone()}</span></div>
+                                                }).collect_view()}
+                                            </td>
+                                            <td>{b.private.then(|| view! {
+                                                <span class="pill neutral" data-badge="private" title=t("ui-admin-brain-private-hint")>{tr("ui-admin-brain-private")}</span>
+                                            })}</td>
+                                        </tr>
+                                    }
+                                }).collect_view()}
+                            </tbody>
+                        </table>
+                    </div>
+                }
+                    .into_any(),
+            }}
+        </div>
     }
 }
 

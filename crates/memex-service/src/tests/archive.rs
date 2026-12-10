@@ -432,3 +432,209 @@ fn an_index_recreated_empty_is_fed_again_at_the_next_request() {
     assert!(svc.tree(&admin, &brain_id).unwrap().iter().any(|t| t.path == "b.md" && t.archived));
     assert!(!memex_search::needs_rebuild(&dir.path().join("index").join(&brain_id)));
 }
+
+fn pin(e: &Env, p: &Principal, paths: &[&str], pinned: bool) -> Result<Vec<FileMeta>> {
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    e.svc.set_pinned(p, &e.brain.id, &paths, pinned)
+}
+
+#[test]
+fn a_pinned_note_is_marked_and_cannot_be_archived_or_replaced() {
+    let e = env();
+    let original = "# Allergies\n\nPeanuts: zanzibar.\n\nAn old line.\n";
+    put(&e, &e.admin, "Health/allergies.md", original);
+    put(&e, &e.admin, "other.md", "# Other\n\nzanzibar\n");
+
+    let meta = pin(&e, &e.admin, &["Health/allergies.md"], true).unwrap().remove(0);
+    // The state is in the note, like the archived one.
+    assert_eq!(text(&e, "Health/allergies.md"), format!("---\npinned: true\n---\n{original}"));
+    assert_eq!(meta.hash, memex_core::content_hash(text(&e, "Health/allergies.md").as_bytes()));
+    let tree = e.svc.tree(&e.admin, &e.brain.id).unwrap();
+    let flags: Vec<(&str, bool, bool)> =
+        tree.iter().map(|t| (t.path.as_str(), t.pinned, t.archived)).collect();
+    assert_eq!(
+        flags,
+        [("Health", false, false), ("Health/allergies.md", true, false), ("other.md", false, false)]
+    );
+    // Search finds it as before, and says it is pinned to who retrieves it.
+    assert_eq!(found(&e, &e.admin, "zanzibar", false), ["Health/allergies.md", "other.md"]);
+    let options = crate::retrieve::RetrieveOptions::default();
+    let passages = e.svc.retrieve(&e.admin, &e.brain.id, "zanzibar", &options).unwrap().results;
+    let pinned: Vec<&str> = passages.iter().filter(|r| r.pinned).map(|r| r.path.as_str()).collect();
+    assert_eq!(pinned, ["Health/allergies.md"]);
+
+    // One action, one attributed entry of the history; asking again adds none.
+    let history = entries(&e, "Health/allergies.md");
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        (history[0].author_name.as_str(), history[0].via.as_str()),
+        (history[1].author_name.as_str(), "web")
+    );
+    pin(&e, &e.admin, &["Health/allergies.md"], true).unwrap();
+    assert_eq!(entries(&e, "Health/allergies.md").len(), 2);
+
+    // Neither archived nor replaced while pinned, alone or among others.
+    let before = text(&e, "Health/allergies.md");
+    let err = archive(&e, &e.admin, &["Health/allergies.md"], true).unwrap_err();
+    assert_eq!((err.kind, err.code.as_str()), (memex_core::ErrorKind::Conflict, "error-pinned"));
+    let err = archive(&e, &e.admin, &["other.md", "Health/allergies.md"], true).unwrap_err();
+    assert_eq!(err.code, "error-pinned");
+    assert_eq!(text(&e, "other.md"), "# Other\n\nzanzibar\n");
+    let err =
+        e.svc.set_superseded_by(&e.admin, &e.brain.id, "Health/allergies.md", Some("other.md")).unwrap_err();
+    assert_eq!((err.kind, err.code.as_str()), (memex_core::ErrorKind::Conflict, "error-pinned"));
+    assert_eq!(text(&e, "Health/allergies.md"), before);
+    assert_eq!(entries(&e, "Health/allergies.md").len(), 2);
+    // An AI client is refused the same way.
+    let editor = delegate(&e.admin, &e.brain, "", Level::Editor);
+    assert_eq!(archive(&e, &editor, &["Health/allergies.md"], true).unwrap_err().code, "error-pinned");
+
+    // A passage of it can still be archived: the note stays, pinned.
+    let sel = PassageSelector::Text("An old line.".into());
+    e.svc.archive_passage(&e.admin, &e.brain.id, "Health/allergies.md", &sel, None).unwrap();
+    assert!(text(&e, "Health/allergies.md").contains(START_MARKER));
+    assert!(e.svc.tree(&e.admin, &e.brain.id).unwrap().iter().any(|t| t.pinned));
+    e.svc.restore_passage(&e.admin, &e.brain.id, "Health/allergies.md", &PassageSelector::All, None).unwrap();
+
+    // Unpinned, it is the note it was, and can be archived.
+    pin(&e, &e.admin, &["Health/allergies.md"], false).unwrap();
+    assert_eq!(text(&e, "Health/allergies.md"), original);
+    assert!(e.svc.tree(&e.admin, &e.brain.id).unwrap().iter().all(|t| !t.pinned));
+    archive(&e, &e.admin, &["Health/allergies.md"], true).unwrap();
+
+    // An archived or replaced note is restored first, by its own action.
+    let err = pin(&e, &e.admin, &["Health/allergies.md"], true).unwrap_err();
+    assert_eq!((err.kind, err.code.as_str()), (memex_core::ErrorKind::Conflict, "error-pin-archived"));
+    e.svc.set_superseded_by(&e.admin, &e.brain.id, "other.md", Some("Health/allergies.md")).unwrap();
+    assert_eq!(pin(&e, &e.admin, &["other.md"], true).unwrap_err().code, "error-pin-archived");
+    archive(&e, &e.admin, &["Health/allergies.md"], false).unwrap();
+    pin(&e, &e.admin, &["Health/allergies.md"], true).unwrap();
+    assert_eq!(pin(&e, &e.admin, &["missing.md"], true).unwrap_err().kind, memex_core::ErrorKind::NotFound);
+}
+
+#[test]
+fn pinning_needs_the_right_to_write_the_note() {
+    let e = env();
+    put(&e, &e.admin, "Shared/a.md", "zanzibar\n");
+    put(&e, &e.admin, "Private/b.md", "zanzibar\n");
+    let reader = user(&e.svc, "reader", Role::Member);
+    e.svc.set_grant(&e.admin, &e.brain.id, "Shared", &reader.user_id, Level::Read).unwrap();
+    assert_eq!(pin(&e, &reader, &["Shared/a.md"], true).unwrap_err().kind, memex_core::ErrorKind::Forbidden);
+    assert_eq!(pin(&e, &reader, &["Private/b.md"], true).unwrap_err().kind, memex_core::ErrorKind::NotFound);
+    let read_only = delegate(&e.admin, &e.brain, "", Level::Read);
+    assert_eq!(
+        pin(&e, &read_only, &["Shared/a.md"], true).unwrap_err().kind,
+        memex_core::ErrorKind::Forbidden
+    );
+
+    // An AI client allowed to edit pins under its own name.
+    let editor = delegate(&e.admin, &e.brain, "Shared", Level::Editor);
+    pin(&e, &editor, &["Shared/a.md"], true).unwrap();
+    let entry = &entries(&e, "Shared/a.md")[0];
+    assert_eq!((entry.via.as_str(), entry.client.as_deref()), ("mcp", Some("Claude")));
+    assert_eq!(pin(&e, &editor, &["Private/b.md"], true).unwrap_err().kind, memex_core::ErrorKind::NotFound);
+
+    // A reader sees the mark and cannot remove it.
+    assert!(e.svc.tree(&reader, &e.brain.id).unwrap().iter().any(|t| t.path == "Shared/a.md" && t.pinned));
+    assert_eq!(pin(&e, &reader, &["Shared/a.md"], false).unwrap_err().kind, memex_core::ErrorKind::Forbidden);
+    assert!(text(&e, "Shared/a.md").starts_with("---\npinned: true\n---\n"));
+}
+
+#[test]
+fn pinned_notes_are_never_proposed_for_sorting() {
+    let e = env();
+    put_aged(&e, "ancient.md", "a\n", 900);
+    put_aged(&e, "old.md", "b\n", 400);
+    // Pinned in another editor long ago: the key alone is enough.
+    put_aged(&e, "old-pinned.md", "---\npinned: true\n---\nc\n", 2000);
+    let now = memex_core::now();
+    let listed = |days: i64| -> Vec<String> {
+        let answer = e.svc.to_sort(&e.admin, &e.brain.id, None, 100, now + days * 86_400).unwrap();
+        assert_eq!(answer.total, answer.notes.len());
+        answer.notes.into_iter().map(|n| n.path).collect()
+    };
+    assert_eq!(listed(0), ["ancient.md", "old.md"]);
+    // Pinning is a change of the note; what counts is that it stays off
+    // the list however long it is then left alone.
+    pin(&e, &e.admin, &["ancient.md"], true).unwrap();
+    assert_eq!(listed(0), ["old.md"]);
+    assert_eq!(listed(5000), ["old.md"]);
+    // Unpinned, it is a note like any other again.
+    pin(&e, &e.admin, &["ancient.md", "old-pinned.md"], false).unwrap();
+    assert_eq!(listed(0), ["old.md"]);
+    let mut all = listed(5000);
+    all.sort();
+    assert_eq!(all, ["ancient.md", "old-pinned.md", "old.md"]);
+}
+
+#[test]
+fn a_pinned_note_is_not_deleted_alone_or_with_its_folder() {
+    let e = env();
+    put(&e, &e.admin, "Health/allergies.md", "# Allergies\n");
+    put(&e, &e.admin, "Health/Old/visit.md", "# Visit\n");
+    put(&e, &e.admin, "Healthy.md", "---\npinned: true\n---\n# Not in the folder\n");
+    put(&e, &e.admin, "data.txt", "---\npinned: true\n---\nnot a note\n");
+    pin(&e, &e.admin, &["Health/Old/visit.md"], true).unwrap();
+    let refused = |p: &Principal, path: &str| {
+        let err = e.svc.delete(p, &e.brain.id, path, None).unwrap_err();
+        assert_eq!(
+            (err.kind, err.code.as_str()),
+            (memex_core::ErrorKind::Conflict, "error-pinned"),
+            "{path}"
+        );
+        err.message
+    };
+    // The note, and every folder above it, naming the note.
+    assert!(refused(&e.admin, "Health/Old/visit.md").starts_with("Health/Old/visit.md is pinned"));
+    assert!(refused(&e.admin, "Health/Old").starts_with("Health/Old/visit.md is pinned"));
+    assert!(refused(&e.admin, "Health").starts_with("Health/Old/visit.md is pinned"));
+    let editor = delegate(&e.admin, &e.brain, "", Level::Editor);
+    refused(&editor, "Health/Old/visit.md");
+    refused(&editor, "Health");
+    refused(&e.admin, "Healthy.md");
+    // Nothing went, not even the notes beside it.
+    assert!(text(&e, "Health/allergies.md").starts_with("# Allergies"));
+    assert_eq!(entries(&e, "Health/Old/visit.md").len(), 2);
+    // What is not pinned is deleted as before; front matter means nothing outside notes.
+    assert_eq!(e.svc.delete(&e.admin, &e.brain.id, "Health/allergies.md", None).unwrap(), 1);
+    assert_eq!(e.svc.delete(&e.admin, &e.brain.id, "data.txt", None).unwrap(), 1);
+
+    // A pinned note the caller cannot read is not named: the rights answer.
+    let guest = user(&e.svc, "guest", Role::Member);
+    e.svc.set_grant(&e.admin, &e.brain.id, "Health", &guest.user_id, Level::Editor).unwrap();
+    e.svc.set_grant(&e.admin, &e.brain.id, "Health/Old", &guest.user_id, Level::None).unwrap();
+    let err = e.svc.delete(&guest, &e.brain.id, "Health", None).unwrap_err();
+    assert_eq!(err.kind, memex_core::ErrorKind::Forbidden);
+
+    // A deletion pushed by a device is let through: a rename made there
+    // arrives as a deletion and a creation.
+    let device = Principal { via: memex_core::Via::Sync, ..e.admin.clone() };
+    assert_eq!(e.svc.delete(&device, &e.brain.id, "Healthy.md", None).unwrap(), 1);
+
+    // Unpinned, the folder goes.
+    pin(&e, &e.admin, &["Health/Old/visit.md"], false).unwrap();
+    assert_eq!(e.svc.delete(&e.admin, &e.brain.id, "Health", None).unwrap(), 1);
+}
+
+#[test]
+fn a_pinned_note_is_moved_and_stays_pinned() {
+    let e = env();
+    put(&e, &e.admin, "Health/allergies.md", "# Allergies\n");
+    pin(&e, &e.admin, &["Health/allergies.md"], true).unwrap();
+    let pinned = || -> Vec<String> {
+        let tree = e.svc.tree(&e.admin, &e.brain.id).unwrap();
+        tree.into_iter().filter(|t| t.pinned).map(|t| t.path).collect()
+    };
+    // Renamed, then moved with its folder: the pin is in the note and follows it.
+    e.svc.rename(&e.admin, &e.brain.id, "Health/allergies.md", "Health/Allergies 2026.md").unwrap();
+    assert_eq!(pinned(), ["Health/Allergies 2026.md"]);
+    e.svc.rename(&e.admin, &e.brain.id, "Health", "Me/Health").unwrap();
+    assert_eq!(pinned(), ["Me/Health/Allergies 2026.md"]);
+    assert_eq!(text(&e, "Me/Health/Allergies 2026.md"), "---\npinned: true\n---\n# Allergies\n");
+    let editor = delegate(&e.admin, &e.brain, "", Level::Editor);
+    e.svc.rename(&editor, &e.brain.id, "Me/Health/Allergies 2026.md", "Allergies.md").unwrap();
+    assert_eq!(pinned(), ["Allergies.md"]);
+    // Still protected where it now is.
+    assert_eq!(archive(&e, &e.admin, &["Allergies.md"], true).unwrap_err().code, "error-pinned");
+    assert_eq!(e.svc.delete(&e.admin, &e.brain.id, "Allergies.md", None).unwrap_err().code, "error-pinned");
+}

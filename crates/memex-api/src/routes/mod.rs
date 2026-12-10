@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod admin;
 pub mod brains;
 pub mod events;
+pub mod import;
 pub mod integrations;
 pub mod oauth;
 pub mod semantic;

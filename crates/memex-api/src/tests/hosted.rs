@@ -97,6 +97,12 @@ async fn login(s: &Server, email: &str, password: &str) -> (Client, reqwest::Res
     (c, res)
 }
 
+/// Sends the form of the page a confirmation link leads to.
+async fn confirm(s: &Server, token: &str, password: &str) -> reqwest::Response {
+    let body = json!({"password": password});
+    client().post(s.api(&format!("/auth/verify/{token}"))).json(&body).send().await.unwrap()
+}
+
 /// Signs up, opens the confirmation link and signs in.
 pub(super) async fn join(s: &Server, mailbox: &Mailbox, email: &str) -> Client {
     let seen = mailbox.count();
@@ -104,7 +110,7 @@ pub(super) async fn join(s: &Server, mailbox: &Mailbox, email: &str) -> Client {
     let res = register(s, json!({"email": email, "name": name, "password": PW})).await;
     assert_eq!(res.status(), StatusCode::ACCEPTED, "{}", res.text().await.unwrap());
     let token = token_in(&mailbox.next(seen, email).await, "verify-email");
-    let res = client().post(s.api(&format!("/auth/verify/{token}"))).send().await.unwrap();
+    let res = confirm(s, &token, PW).await;
     assert_eq!(res.status(), StatusCode::OK);
     let (c, res) = login(s, email, PW).await;
     assert_eq!(res.status(), StatusCode::OK);
@@ -199,8 +205,8 @@ async fn signing_up_takes_a_confirmed_address() {
     let second = token_in(&mailbox.next(seen, "zoe@example.test").await, "verify-email");
     assert_ne!(first, second);
     let verify = |token: String| {
-        let req = client().post(s.api(&format!("/auth/verify/{token}")));
-        async move { req.send().await.unwrap() }
+        let s = &s;
+        async move { confirm(s, &token, PW).await }
     };
     assert_eq!(verify(first).await.status(), StatusCode::NOT_FOUND);
     // The same answer for an address nobody signed up with, and no message.
@@ -220,6 +226,15 @@ async fn signing_up_takes_a_confirmed_address() {
         token_in(all[seen - 1]["text"].as_str().unwrap(), "verify-email")
     };
 
+    // The link alone confirms nothing: it takes the password typed at
+    // sign-up, and a wrong one leaves the link as it was.
+    let res = confirm(&s, &last, "not-the-password").await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(code_of(res).await, "error-credentials");
+    let res = client().post(s.api(&format!("/auth/verify/{last}"))).json(&json!({})).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "no password is a wrong password");
+    let (_, res) = login(&s, "zoe@example.test", PW).await;
+    assert_eq!(code_of(res).await, "error-email-unverified");
     let res = verify(last.clone()).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert!(res.headers().get("set-cookie").is_none(), "the link signs nobody in");
@@ -438,7 +453,12 @@ async fn strangers_cannot_find_each_other() {
     let me: Value = zoe.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
     assert_eq!(me["pending_email"], "zoe.new@example.test");
     let token = token_in(&mailbox.next(seen, "zoe.new@example.test").await, "verify-email");
-    let res = client().post(s.api(&format!("/auth/verify/{token}"))).send().await.unwrap();
+    // Whoever reads the new address needs the password of the account.
+    let res = confirm(&s, &token, "not-the-password").await;
+    assert_eq!(code_of(res).await, "error-credentials");
+    let me: Value = zoe.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["user"]["email"], "zoe@example.test");
+    let res = confirm(&s, &token, PW).await;
     assert_eq!(res.status(), StatusCode::OK);
     let me: Value = zoe.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
     assert_eq!(me["user"]["email"], "zoe.new@example.test");
@@ -1115,9 +1135,9 @@ async fn signing_up_again_does_not_replace_a_pending_password() {
     let other = token_in(&mailbox.next(seen, "ada@example.test").await, "verify-email");
     assert_ne!(own, other);
 
-    let verify = |token: String| {
-        let req = client().post(s.api(&format!("/auth/verify/{token}")));
-        async move { req.send().await.unwrap().status() }
+    let verify = |token: String, password: &'static str| {
+        let s = &s;
+        async move { confirm(s, &token, password).await.status() }
     };
     // The link is a page with a button: fetching it confirms nothing.
     let page = client().get(format!("{}/verify-email/{own}", s.url)).send().await.unwrap();
@@ -1127,12 +1147,59 @@ async fn signing_up_again_does_not_replace_a_pending_password() {
     let (_, res) = login(&s, "ada@example.test", "mallory-s-password").await;
     assert_eq!(code_of(res).await, "error-email-unverified", "no password opens a pending account");
 
-    assert_eq!(verify(own).await, StatusCode::OK);
+    // Ada picks the wrong message of the two: her password does not
+    // confirm what Mallory typed, and Mallory's does not confirm hers.
+    assert_eq!(verify(other.clone(), PW).await, StatusCode::FORBIDDEN);
+    assert_eq!(verify(own.clone(), "mallory-s-password").await, StatusCode::FORBIDDEN);
+    let (_, res) = login(&s, "ada@example.test", "mallory-s-password").await;
+    assert_eq!(code_of(res).await, "error-email-unverified", "nothing was confirmed");
+
+    assert_eq!(verify(own, PW).await, StatusCode::OK);
     let (_, res) = login(&s, "ada@example.test", PW).await;
     assert_eq!(res.status(), StatusCode::OK);
     let (_, res) = login(&s, "ada@example.test", "mallory-s-password").await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(verify(other).await, StatusCode::NOT_FOUND, "the other link died");
+    assert_eq!(verify(other, "mallory-s-password").await, StatusCode::NOT_FOUND, "the other link died");
+    let (_, res) = login(&s, "ada@example.test", PW).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// A confirmation link is not a place to guess a password from: wrong
+/// passwords are counted with the budget of failed sign-ins, and the link
+/// still works once the window has passed.
+#[tokio::test]
+async fn wrong_passwords_on_a_confirmation_link_are_counted() {
+    let (s, admin, mailbox) = open_instance().await;
+    let res = admin
+        .patch(s.api("/admin/settings"))
+        .json(&json!({"login_account_attempts": 3}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ada = json!({"email": "ada@example.test", "name": "Ada", "password": PW});
+    assert_eq!(register(&s, ada).await.status(), StatusCode::ACCEPTED);
+    let link = token_in(&mailbox.next(0, "ada@example.test").await, "verify-email");
+
+    for _ in 0..3 {
+        let res = confirm(&s, &link, "not-the-password").await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    // The budget is spent: the right password is not even looked at.
+    let res = confirm(&s, &link, PW).await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code_of(res).await, "error-rate-limited");
+    // A link that does not exist answers as before, counted or not.
+    assert_eq!(confirm(&s, "no-such-link", PW).await.status(), StatusCode::NOT_FOUND);
+    let (_, res) = login(&s, "ada@example.test", PW).await;
+    assert_eq!(code_of(res).await, "error-email-unverified");
+
+    // (Later: the window has passed.) The link was not used up, and a
+    // confirmation that succeeds is not counted.
+    let id = s.state.svc.store.get_user_by_email("ada@example.test").unwrap().unwrap().0.id;
+    s.state.login_limiter.reset(&format!("verify:{id}"));
+    assert_eq!(confirm(&s, &link, "not-the-password").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(confirm(&s, &link, PW).await.status(), StatusCode::OK);
     let (_, res) = login(&s, "ada@example.test", PW).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
@@ -1213,9 +1280,14 @@ async fn an_invitation_does_not_vouch_for_an_address_on_an_open_instance() {
     assert!(s.state.svc.store.user_grants(&board, &ceo.id).unwrap().is_empty());
     assert!(s.state.svc.store.user_grants(&bait, &ceo.id).unwrap().is_empty());
 
-    // Only whoever reads the mailbox makes the account real; the grants
-    // of the invitation and the waiting share arrive then.
-    let res = client().post(s.api(&format!("/auth/verify/{link}"))).send().await.unwrap();
+    // The person who reads the mailbox cannot make real an account whose
+    // password someone else chose; it takes the mailbox and that password.
+    // The grants of the invitation and the waiting share arrive then.
+    let res = confirm(&s, &link, PW).await;
+    assert_eq!(code_of(res).await, "error-credentials");
+    let (_, res) = login(&s, "ceo@example.test", "zoe-s-other-password").await;
+    assert_eq!(code_of(res).await, "error-email-unverified");
+    let res = confirm(&s, &link, "zoe-s-other-password").await;
     assert_eq!(res.status(), StatusCode::OK);
     let (ceo, res) = login(&s, "ceo@example.test", "zoe-s-other-password").await;
     assert_eq!(res.status(), StatusCode::OK);
@@ -1265,7 +1337,7 @@ async fn the_mailed_invitation_link_proves_its_address() {
     let (_, res) = login(&s, "ceo@example.test", PW).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     // Lin confirms, then the mailed link would find the address taken.
-    let res = client().post(s.api(&format!("/auth/verify/{pending}"))).send().await.unwrap();
+    let res = confirm(&s, &pending, PW).await;
     assert_eq!(res.status(), StatusCode::OK);
 
     // A second invitation, accepted with the link from the mailbox and
@@ -1331,7 +1403,7 @@ async fn the_old_address_hears_of_a_change_and_a_new_password_cancels_it() {
     assert_eq!(res.status(), StatusCode::OK);
 
     // The change asked with the old password is dead.
-    let res = client().post(s.api(&format!("/auth/verify/{link}"))).send().await.unwrap();
+    let res = confirm(&s, &link, "zoe-s-new-password").await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     let me: Value = zoe.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
     assert_eq!(me["user"]["email"], "zoe@example.test");
@@ -1344,7 +1416,7 @@ async fn the_old_address_hears_of_a_change_and_a_new_password_cancels_it() {
     let asked = mailbox.next(seen, "zoe@example.test").await;
     let link = token_in(&mailbox.next(seen, "zoe.new@example.test").await, "verify-email");
     let seen = mailbox.settled().await;
-    let res = client().post(s.api(&format!("/auth/verify/{link}"))).send().await.unwrap();
+    let res = confirm(&s, &link, "zoe-s-new-password").await;
     assert_eq!(res.status(), StatusCode::OK);
     let done = mailbox.next(seen, "zoe@example.test").await;
     assert!(done.contains("zoe.new@example.test") && done != asked, "{done}");

@@ -447,6 +447,75 @@ const PHONE_INFO = { version: '1.2.3', platform: 'ios', arch: 'aarch64', mobile:
     unwatch(quiet);
   });
 
+  if (real) {
+    await test('import: a folder of this computer becomes a brain of the space, and is left as it was', async () => {
+      const fs = require('fs');
+      const path = require('path');
+      const source = path.join(process.env.WORK, 'import-source', 'Old notes');
+      const files = {
+        'Start.md': '# Start\n\nSee [[Plans/Which one?]].\n',
+        'Plans/Which one?.md': '# Which one?\n\nThe narwhal option.\n',
+        '.obsidian/app.json': '{}',
+      };
+      for (const [name, body] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(source, name)), { recursive: true });
+        fs.writeFileSync(path.join(source, name), body);
+      }
+      const form = page.locator('[data-form=import]');
+      const report = page.locator('[data-import=report]');
+      await page.goto(`${url}/b/${SLUG}`);
+      await page.locator('.brain-switch').click();
+      await page.locator('.menu [data-action=import]').click();
+      await form.waitFor();
+      // The app reads the disk itself: no file is sent by the page.
+      assert((await form.locator('input[type=file]').count()) === 0, 'no upload fields in the app');
+      assert((await form.locator('[data-action=import-pick-folder]').count()) === 0, 'without a shell the path is typed');
+      await page.locator('input[name=import-to][value=new]').check();
+      await page.fill('input[name=import-path]', 'Old notes');
+      await page.locator('[data-action=import-start]').click();
+      await form.locator('.form-error').waitFor(); // a folder is named by its full path
+      await page.fill('input[name=import-path]', source);
+      await page.locator('[data-action=import-start]').click();
+      await report.waitFor();
+      assert((await report.getAttribute('data-state')) === 'done', 'the import went to its end');
+      assert((await report.locator('[data-import=imported]').getAttribute('data-count')) === '2', 'both notes came in');
+      assert((await report.locator('[data-import=renamed]').getAttribute('data-count')) === '1', 'one under a clean name');
+      await shot(page, 'import-desktop-report');
+      await page.locator('[data-action=import-open]').click();
+      const brain = (await api(ctx, url).get('/brains')).brains.find((b) => b.name === 'Old notes');
+      assert(brain, 'the brain is listed in the app');
+      await page.waitForURL(`**/b/${brain.slug}`);
+      await row(page, 'Start.md').waitFor();
+      // On this computer, in the folder of the space.
+      const local = path.join(NOTES_FOLDER, SPACE_FOLDER, brain.slug);
+      assert(fs.readFileSync(path.join(local, 'Plans/Which one-.md'), 'utf8') === files['Plans/Which one?.md'], 'the note is in the folder of the space');
+      assert(fs.readFileSync(path.join(local, 'Start.md'), 'utf8') === '# Start\n\nSee [[Plans/Which one-]].\n', 'its link follows the new name');
+      assert(!fs.existsSync(path.join(local, '.obsidian')), 'hidden folders stay out');
+      // The original was copied, not moved or changed.
+      for (const [name, body] of Object.entries(files)) assert(fs.readFileSync(path.join(source, name), 'utf8') === body, `${name} is untouched`);
+      // And it reaches the server, under the account of the space.
+      await eventually(async () => (await S.get('/brains')).brains.some((b) => b.slug === brain.slug), 'the brain exists on the server');
+      await eventually(async () => (await S.raw(`/brains/${brain.slug}/files/${enc('Plans/Which one-.md')}`)).status() === 200, 'its notes are sent to the server', 20000);
+      assert((await S.read(brain.slug, 'Start.md')) === '# Start\n\nSee [[Plans/Which one-]].\n', 'same text on the server');
+
+      // In the app window, the system's dialog names the folder.
+      const shell = await inShell({ info: DESKTOP_INFO, pick: source });
+      await shell.goto(`${url}/b/${SLUG}`);
+      await shell.locator('.brain-switch').click();
+      await shell.locator('.menu [data-action=import]').click();
+      await shell.locator('[data-form=import] [data-action=import-pick-folder]').click();
+      await eventually(async () => (await shell.inputValue('input[name=import-path]')) === source, 'the picked folder fills the path');
+      assert((await invoked(shell)).some((c) => c[0] === 'pick_folder'), 'pick_folder was called');
+      await shell.close();
+      unwatch(shell);
+      // The steps that follow expect the one brain of the main suite.
+      await S.del(`/brains/${brain.slug}`);
+      await eventually(async () => !(await api(ctx, url).get('/brains')).brains.some((b) => b.slug === brain.slug), 'the brain leaves the app once deleted on the server', 20000);
+      await page.goto(`${url}/b/${SLUG}`);
+      await row(page, 'Clients').waitFor();
+    });
+  }
+
   await test('shell on a phone: no folder controls, store updates, files saved through the shell', async () => {
     const size = { width: 390, height: 844 };
     const phone = await inShell({ info: { ...PHONE_INFO, save_file: true } }, size);

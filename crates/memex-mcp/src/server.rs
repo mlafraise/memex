@@ -44,7 +44,8 @@ folder where it belongs. Search first and update the existing note (`edit_note`,
 rather than creating a duplicate. Link related notes with [[wiki links]].
 
 Outdated notes: use `archive_note`, with `superseded_by` when a newer note replaces it, rather than \
-deleting.
+deleting. Pin a note (`pinned: true`) only when the user asks or says it is permanent; never unpin, \
+archive or delete a pinned note on your own.
 
 Some folders may be read-only: if a write is refused, tell the user instead of retrying.";
 
@@ -79,6 +80,18 @@ fn fail<T>(message: impl Into<String>) -> Result<T, Failure> {
 }
 
 type ToolResult = Result<CallToolResult, ErrorData>;
+
+/// Refuses a change of text that would undo the pin of a note in passing:
+/// drop `pinned: true` from its front matter, or archive it.
+fn keeps_pin(path: &str, old: &str, new: &str) -> Result<(), Failure> {
+    let now = memex_archive::note_state(new);
+    if memex_archive::note_state(old).pinned && (!now.pinned || now.shelved()) {
+        return fail(format!(
+            "error-pinned: {path} is pinned: the user asked never to forget it. Nothing was written. Keep `pinned: true` in its front matter and do not archive it; to unpin it at the user's request, call `archive_note` with `pinned: false`."
+        ));
+    }
+    Ok(())
+}
 
 /// MCP handler shared by all requests (one cheap clone per request).
 #[derive(Clone)]
@@ -202,6 +215,11 @@ struct ArchiveNoteParams {
     /// True to archive (the default), false to restore.
     #[serde(default)]
     archived: Option<bool>,
+    /// Instead of archiving: true to pin the note (the user asked never to forget it), false to
+    /// unpin it. A pinned note cannot be archived or superseded. Pass it alone, with `brain` and
+    /// `path`.
+    #[serde(default)]
+    pinned: Option<bool>,
     /// Path of the note of the same brain that replaces this one. Whoever reads the old note is
     /// pointed to it. Restoring the note removes the mark.
     #[serde(default)]
@@ -373,7 +391,7 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "List the folders and files under a folder of a brain. Files come with their size in bytes, content hash, last modification time and author, and your permission level on them; archived notes are marked `archived`.",
+        description = "List the folders and files under a folder of a brain. Files come with their size in bytes, content hash, last modification time and author, and your permission level on them; archived notes are marked `archived`, pinned notes `pinned`.",
         annotations(
             title = "List directory",
             read_only_hint = true,
@@ -425,6 +443,9 @@ impl MemexServer {
                         if e.archived {
                             entry["archived"] = json!(true);
                         }
+                        if e.pinned {
+                            entry["pinned"] = json!(true);
+                        }
                         entry
                     }
                 })
@@ -435,7 +456,7 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "Read a note: its text, its content hash (pass it as `expected_hash` to `write_note`), and when and by whom it was last changed. For a long note, set `outline` to get only its headings with their size in tokens, then `section` to read one of them. Archived passages are left out and counted in `archived_passages` (pass `include_archived` to get them); `archived` and `superseded_by` tell when the note itself is outdated.",
+        description = "Read a note: its text, its content hash (pass it as `expected_hash` to `write_note`), and when and by whom it was last changed. For a long note, set `outline` to get only its headings with their size in tokens, then `section` to read one of them. Archived passages are left out and counted in `archived_passages` (pass `include_archived` to get them); `archived` and `superseded_by` tell when the note itself is outdated, `pinned` that the user asked never to forget it.",
         annotations(
             title = "Read note",
             read_only_hint = true,
@@ -482,6 +503,9 @@ impl MemexServer {
             if state.shelved() {
                 result["archived"] = json!(true);
                 result["notice"] = json!("This note is archived: it may be outdated.");
+            }
+            if state.pinned {
+                result["pinned"] = json!(true);
             }
             if let Some(by) = replaced_by {
                 result["superseded_by"] = json!(by);
@@ -585,6 +609,9 @@ impl MemexServer {
                         current.meta.path
                     ));
                 }
+                if let Ok(old) = std::str::from_utf8(&current.bytes) {
+                    keeps_pin(&current.meta.path, old, &args.content)?;
+                }
             }
             let outcome = service.write(p, &args.brain, &args.path, args.content.into_bytes(), mode)?;
             Ok(written(&outcome, if existed { "updated" } else { "created" }))
@@ -635,6 +662,9 @@ impl MemexServer {
                     ));
                 }
                 let edited = text.replace(args.old_text.as_str(), &args.new_text);
+                if is_markdown(&file.meta.path) {
+                    keeps_pin(&file.meta.path, &text, &edited)?;
+                }
                 let outcome = service.write(
                     p,
                     &args.brain,
@@ -691,10 +721,14 @@ impl MemexServer {
                         file.meta.path
                     ));
                 };
+                let old = text.clone();
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
                 text.push_str(&args.content);
+                if is_markdown(&file.meta.path) {
+                    keeps_pin(&file.meta.path, &old, &text)?;
+                }
                 let outcome = service.write(
                     p,
                     &args.brain,
@@ -731,7 +765,7 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "Delete a note, or a folder and everything in it. Returns the number of files deleted. Deleted notes stay in the brain's history and can be restored by the user.",
+        description = "Delete a note, or a folder and everything in it. Returns the number of files deleted. Deleted notes stay in the brain's history and can be restored by the user. A pinned note, or a folder holding one, is not deleted until the note is unpinned.",
         annotations(
             title = "Delete",
             read_only_hint = false,
@@ -775,9 +809,9 @@ impl MemexServer {
     }
 
     #[tool(
-        description = "Archive a note that is outdated, or restore it (`archived: false`). Nothing is deleted: an archived note stays readable and editable, but `search` leaves it out unless asked. With `superseded_by`, readers are pointed to the note that replaces it. With `section` or `text`, only that passage of the note is archived or restored.",
+        description = "Archive a note that is outdated, or restore it (`archived: false`). Nothing is deleted: an archived note stays readable and editable, but `search` leaves it out unless asked. With `superseded_by`, readers are pointed to the note that replaces it. With `section` or `text`, only that passage of the note is archived or restored. With `pinned: true` instead, the note is pinned: it is never proposed for sorting and cannot be archived or superseded until unpinned (`pinned: false`); do this only when the user asks.",
         annotations(
-            title = "Archive or restore",
+            title = "Archive, restore or pin",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -793,6 +827,22 @@ impl MemexServer {
             let given = |value: &Option<String>| {
                 value.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from)
             };
+            if let Some(pinned) = args.pinned {
+                let alone = args.archived.is_none()
+                    && given(&args.superseded_by).is_none()
+                    && given(&args.section).is_none()
+                    && given(&args.text).is_none();
+                if !alone {
+                    return fail(
+                        "error-invalid: `pinned` goes alone: leave `archived`, `superseded_by`, `section` and `text` out",
+                    );
+                }
+                let metas = service.set_pinned(p, &args.brain, std::slice::from_ref(&args.path), pinned)?;
+                let Some(meta) = metas.into_iter().next() else {
+                    return Err(Error::not_found("file").into());
+                };
+                return Ok(json!({ "path": meta.path, "hash": meta.hash, "pinned": pinned, "scope": "note" }));
+            }
             let archived = args.archived.unwrap_or(true);
             let by = given(&args.superseded_by);
             let selector = match (given(&args.section), args.text.filter(|t| !t.trim().is_empty())) {

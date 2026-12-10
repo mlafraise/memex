@@ -775,6 +775,33 @@ fn archived_notes_are_found_only_when_asked_for() {
 }
 
 #[test]
+fn pinned_notes_are_listed_and_searched_like_any_other() {
+    let (_dir, index) = new_index();
+    index.upsert("plain.md", "# Plain\nzanzibar plan").unwrap();
+    index.upsert("kept.md", "---\npinned: true\n---\n# Kept\nzanzibar plan").unwrap();
+    // A pinned note with an archived passage is two documents, listed once.
+    let passage = format!(
+        "---\npinned: true\n---\nzanzibar now\n{}\nbefore\n{}\n",
+        memex_archive::START_MARKER,
+        memex_archive::END_MARKER
+    );
+    index.upsert("partly.md", &passage).unwrap();
+    index.upsert("data.txt", "---\npinned: true\n---\nzanzibar numbers").unwrap();
+    assert_eq!(sorted(index.pinned_paths().unwrap()), ["kept.md", "partly.md"]);
+    assert!(index.archived_paths().unwrap().is_empty());
+    assert_eq!(sorted(paths(&index, "zanzibar")), ["data.txt", "kept.md", "partly.md", "plain.md"]);
+    // The pin weighs nothing in the ranking.
+    let score = || {
+        let hits = index.search("zanzibar plan", 10, &all).unwrap();
+        hits.into_iter().find(|h| h.path == "kept.md").unwrap().score
+    };
+    let pinned = score();
+    index.upsert("kept.md", "---\npinned: false\n---\n# Kept\nzanzibar plan").unwrap();
+    assert_eq!(score(), pinned);
+    assert_eq!(index.pinned_paths().unwrap(), ["partly.md"]);
+}
+
+#[test]
 fn archived_passages_neither_match_nor_show_unless_asked_for() {
     let (_dir, index) = new_index();
     let note = format!(

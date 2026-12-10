@@ -62,9 +62,23 @@ repository rather than a public issue.
   password until a link is used. Signing up again with an address that is
   not confirmed adds a link and replaces nothing: whoever uses link N gets
   the password typed with link N, and the first link used makes the others
-  worthless. The link leads to a page with a button; opening it (a mail
+  worthless. The link leads to a page with a form; opening it (a mail
   filter, a link preview) confirms nothing. Each sign-up counts against
   the per-mailbox limit of confirmation messages (3 an hour).
+- **A confirmation link is used with the password it stands for.** The
+  page the link opens asks for a password, and the link confirms only if
+  it is the one typed with that very sign-up. If someone else signs up
+  with your address, their message looks like yours, but their link
+  refuses your password and they cannot use it either: it takes the
+  mailbox and the password together. The same holds for the other links:
+  an account made from an invitation is confirmed with the password
+  chosen when accepting it, and a new address with the current password
+  of the account, so that a person who receives such a link by mistake
+  cannot attach their address to someone else's account. A wrong password
+  leaves the link usable and is counted per account like a failed sign-in
+  (`login_account_attempts` per `login_window_minutes`; 429 beyond). A
+  link that is unknown, used or expired answers the same whatever is
+  typed.
 - **On an open instance an invitation does not vouch for an address.**
   Any member may create one there, so an account made from an invitation
   is created unconfirmed like a sign-up, cannot sign in, and receives the
@@ -619,11 +633,13 @@ gives.
   after sharing with it on an open instance: their own list then shows a
   person or a waiting share. Each attempt e-mails the address and is rate
   limited; nothing else lets members enumerate accounts.
-- **Whoever reads a mailbox decides which sign-up it confirms.** If
-  someone else signs up with your address, two messages that look alike
-  arrive, and using theirs gives the account the password they typed.
-  Using your own link, or resetting the password from the sign-in page,
-  takes the account back and closes their sessions.
+- **Someone who signs up with your address before you confirm it sends
+  you a message that looks like yours.** Their link refuses your password,
+  so nothing is confirmed with what they typed: use the link of your own
+  sign-up, or sign up again to receive a new one. Where the pending
+  account was made from an invitation by someone who does not read your
+  address, no link accepts your password; resetting the password from the
+  sign-in page gives you the account, with a password of your own.
 - **Addresses of accounts made while registration was closed were never
   confirmed** (invitations, the first administrator, `memex` on the
   server). They stay trusted if registration is opened later: open it on

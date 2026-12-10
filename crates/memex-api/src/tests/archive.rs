@@ -203,3 +203,85 @@ async fn the_notes_to_sort_are_listed_over_http() {
     text(&s, &admin, &b, "old.md").await;
     assert_eq!(get(&s, &admin, &format!("/brains/{b}/to-sort?days=365")).await["total"], 0);
 }
+
+#[tokio::test]
+async fn notes_are_pinned_and_unpinned_over_http() {
+    let s = server().await;
+    let admin = s.admin().await;
+    let b = s.brain(&admin, "Agence").await;
+    s.put(&admin, &b, "Kept/allergies.md", "# Allergies\n\nzanzibar\n").await;
+    s.put(&admin, &b, "other.md", "# Other\n").await;
+    let pin = |paths: Value, pinned: bool| json!({"paths": paths, "pinned": pinned});
+
+    let (status, v) =
+        post(&s, &admin, &format!("/brains/{b}/pin"), pin(json!(["Kept/allergies.md"]), true)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["files"][0]["path"], "Kept/allergies.md");
+    assert!(text(&s, &admin, &b, "Kept/allergies.md")
+        .await
+        .starts_with("---\npinned: true\n---\n# Allergies"));
+    let tree = get(&s, &admin, &format!("/brains/{b}/tree")).await;
+    let entry =
+        |path: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["path"] == path).unwrap().clone();
+    assert_eq!(entry("Kept/allergies.md")["pinned"], true);
+    assert!(entry("other.md").get("pinned").is_none());
+    assert_eq!(hits(&s, &admin, &b, "q=zanzibar").await, ["Kept/allergies.md"]);
+
+    // Archiving and replacing are refused while the note is pinned.
+    let (status, v) = post(
+        &s,
+        &admin,
+        &format!("/brains/{b}/archive"),
+        json!({"paths": ["Kept/allergies.md"], "archived": true}),
+    )
+    .await;
+    assert_eq!((status, v["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("error-pinned")), "{v}");
+    let (status, v) = post(
+        &s,
+        &admin,
+        &format!("/brains/{b}/supersede"),
+        json!({"path": "Kept/allergies.md", "by": "other.md"}),
+    )
+    .await;
+    assert_eq!((status, v["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("error-pinned")), "{v}");
+
+    // Refusals of the route itself.
+    let (status, _) = post(&s, &admin, &format!("/brains/{b}/pin"), pin(json!([]), true)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post(&s, &admin, &format!("/brains/{b}/pin"), pin(json!(["nope.md"]), true)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (reader, _) = s
+        .invite(
+            &admin,
+            "reader@example.test",
+            "guest",
+            json!([{"brain_id": b, "path": "Kept", "level": "read"}]),
+        )
+        .await;
+    let (status, v) =
+        post(&s, &reader, &format!("/brains/{b}/pin"), pin(json!(["Kept/allergies.md"]), false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+
+    // Unpinned: one more entry of the history, and the note can be archived.
+    let (status, _) =
+        post(&s, &admin, &format!("/brains/{b}/pin"), pin(json!(["Kept/allergies.md"]), false)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text(&s, &admin, &b, "Kept/allergies.md").await, "# Allergies\n\nzanzibar\n");
+    let history = get(&s, &admin, &format!("/brains/{b}/history/Kept/allergies.md")).await;
+    assert_eq!(history["changes"].as_array().unwrap().len(), 3);
+    let (status, _) = post(
+        &s,
+        &admin,
+        &format!("/brains/{b}/archive"),
+        json!({"paths": ["Kept/allergies.md"], "archived": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, v) =
+        post(&s, &admin, &format!("/brains/{b}/pin"), pin(json!(["Kept/allergies.md"]), true)).await;
+    assert_eq!(
+        (status, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("error-pin-archived")),
+        "{v}"
+    );
+}

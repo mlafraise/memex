@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/brains/{brain}/archive", post(archive))
         .route("/brains/{brain}/archive/passage", post(archive_passage))
         .route("/brains/{brain}/supersede", post(supersede))
+        .route("/brains/{brain}/pin", post(pin))
         .route("/brains/{brain}/to-sort", get(to_sort))
         .route("/brains/{brain}/grants", get(list_grants).put(set_grant).delete(remove_grant))
         .route("/brains/{brain}/shares", get(list_shares))
@@ -383,6 +384,27 @@ async fn archive(
     }
     let files =
         state.run(move |svc| svc.set_archived(&caller.principal, &brain, &b.paths, b.archived)).await?;
+    Ok(Json(json!({ "files": files })))
+}
+
+#[derive(Deserialize)]
+struct PinBody {
+    paths: Vec<String>,
+    /// `false` unpins.
+    pinned: bool,
+}
+
+/// Pins notes, or unpins them, as one entry of the history.
+async fn pin(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(brain): Path<String>,
+    Json(b): Json<PinBody>,
+) -> ApiResult<Json<Value>> {
+    if b.paths.is_empty() || b.paths.len() > memex_service::TO_SORT_MAX {
+        return Err(invalid("paths must name between 1 and 1000 notes"));
+    }
+    let files = state.run(move |svc| svc.set_pinned(&caller.principal, &brain, &b.paths, b.pinned)).await?;
     Ok(Json(json!({ "files": files })))
 }
 

@@ -907,3 +907,10 @@ a, button, input, select, textarea, label, [role="button"] { touch-action: manip
 .sort-row { gap: 10px; }
 .sort-row .meta { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .list-row.archived .title { color: var(--faint); font-style: italic; }
+/* Import of existing notes */
+.import-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.import-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.import-report { display: flex; flex-direction: column; gap: 10px; }
+.import-list summary { cursor: pointer; font-weight: 500; }
+.import-list ul { margin: 6px 0 0; padding-left: 18px; max-height: 180px; overflow: auto; font-size: 13px; overflow-wrap: anywhere; }
+.import-list p { margin: 6px 0 0; font-size: 13px; }

@@ -336,6 +336,10 @@ fn NoBrains() -> impl IntoView {
                     {icon("plus")}
                     {tr("ui-new-brain")}
                 </button>
+                <button class="btn" type="button" data-action="import" on:click=move |_| state.modal.set(Some(Modal::Import { into: None }))>
+                    {icon("upload")}
+                    {tr("ui-import")}
+                </button>
             </Show>
         </Empty>
     }

@@ -326,6 +326,19 @@ text of a note on its own, and nothing is archived without someone asking.
   passages (what is current, and everything), and vectors are computed on
   what is current. Asking for archived content finds archived passages by
   their words only.
+- **A pin is the same kind of state, in the same place.** `pinned: true` in
+  the front matter, read by the same crate and known to the search index as
+  one more term, so the list of notes to sort leaves pinned notes out
+  without reading them. No table, no migration. It blocks what forgetting
+  does to a whole note (archiving, "replaced by", deleting it or a
+  folder above it) and nothing else: passages of a pinned note can be
+  archived, the note can be edited and moved like any other, and search
+  does not rank it higher. Sync is the exception for deletions: a device
+  pushes a rename as a deletion and a creation, so refusing the deletion
+  would duplicate every pinned note renamed in another editor. Pinning an
+  archived note is refused rather than restoring it in passing, because
+  restoring also drops `superseded_by`. The index is rebuilt once for it,
+  so that a note pinned by hand before the upgrade is known too.
 - **Only notes and passages are archived, not folders.** A folder has no
   file to carry the state, and the owner asked for lines rather than folders.
 - **"Replaced by" is for whole notes.** A passage can be archived but not

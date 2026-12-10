@@ -608,7 +608,8 @@ ui-signup-sent = Nous avons envoyé un lien à { $email }. Ouvre-le pour confirm
 ui-verify-resend = Renvoyer le lien
 ui-verify-resent = Si un compte attend cette adresse, un nouveau lien est en route.
 ui-verify-title = Confirme ton adresse
-ui-verify-hint = Appuie sur le bouton pour confirmer cette adresse e-mail pour ton compte sur { $instance }. Si tu n’es pas à l’origine de cette demande, ferme cette page : il ne se passera rien.
+ui-verify-hint = Saisis le mot de passe de ton compte sur { $instance } (celui que tu as choisi à l’inscription), puis appuie sur le bouton pour confirmer cette adresse e-mail. Si tu n’es pas à l’origine de cette demande, ferme cette page : il ne se passera rien.
+ui-verify-wrong-password = Mot de passe incorrect. Saisis celui que tu as choisi pour ce compte.
 ui-verify-confirm = Confirmer mon adresse
 ui-verify-done-title = Ton adresse est confirmée
 ui-verify-done = { $email } est confirmée. Tu peux te connecter avec.
@@ -679,6 +680,12 @@ ui-admin-private-brains-hint = Tout le monde peut s’inscrire sur cette instanc
 ui-admin-remove-brain-address = Adresse du brain, ou un lien vers lui
 ui-admin-remove-brain-hint = Pour retirer un contenu qui ne doit pas être hébergé ici, tu peux supprimer un brain sans l’ouvrir. Ses fichiers vont dans le dossier corbeille du serveur.
 ui-admin-remove-brain-confirm = Le brain « { $address } » et ses fichiers seront supprimés pour tout le monde. Impossible d’annuler depuis ici.
+ui-admin-instance-brains = Tous les brains de cette instance
+ui-admin-instance-brains-hint = Chaque brain hébergé ici, et à qui il appartient. « Privé » signale un brain créé pendant que les inscriptions étaient ouvertes, ou par un compte créé à ce moment-là : les administrateurs voient son nom et ses propriétaires, jamais son contenu. Seuls les brains que tu peux ouvrir sont des liens.
+ui-admin-instance-brains-none = Pas encore de brain.
+ui-admin-brain-owners = Propriétaires
+ui-admin-brain-private = Privé
+ui-admin-brain-private-hint = Créé pendant que les inscriptions étaient ouvertes, ou par un compte créé à ce moment-là : les administrateurs voient son nom et ses propriétaires, jamais son contenu.
 ui-registration-admins-hint = Tant que les inscriptions sont ouvertes, les administrateurs ne voient pas les brains des autres ; les fermer leur rend cet accès aussitôt. Le changement est inscrit au journal d’audit.
 
 ui-connect-mode-hint = Choisis où vivent tes notes. Avec un serveur, elles y sont conservées, avec une copie sur cet appareil qui reste lisible hors ligne. En mode local, elles n’existent que sur cet appareil.
@@ -894,6 +901,12 @@ ui-to-sort-more = { $n ->
 }
 ui-select-all = Tout sélectionner
 ui-archive-selected = Archiver la sélection ({ $n })
+ui-pin = Épingler
+ui-unpin = Désépingler
+ui-pinned = Épinglée
+ui-pinned-hint = Épinglée : jamais proposée au tri, et pas archivée tant que personne ne la désépingle.
+ui-toast-pinned = Note épinglée. Elle ne sera ni proposée au tri ni archivée.
+ui-toast-unpinned = Note désépinglée.
 ui-via-api = clé d’API
 ui-login-link-ready = Continue pour te connecter.
 ui-login-link-continue = Continuer
@@ -919,3 +932,68 @@ ui-scope-webhooks-manage = gérer les webhooks
 ui-scope-other = autre
 ui-not-in-frame = Cette page ne peut pas être utilisée à l’intérieur d’un autre site.
 ui-not-in-frame-open = Ouvrir Memex
+
+# --- Import de notes existantes ---
+ui-import = Importer des notes…
+ui-import-here = Importer ici…
+ui-import-title = Importer des notes existantes
+ui-import-intro = Récupère un coffre Obsidian, un dossier de fichiers Markdown ou un export Notion. L’original est seulement lu : rien n’y est modifié ni déplacé.
+ui-import-to = Importer dans
+ui-import-to-new = Un nouveau brain, au nom du dossier ou de l’archive
+ui-import-to-here = « { $folder } », dans un nouveau dossier au nom de la source
+ui-import-choose-folder = Choisir un dossier…
+ui-import-choose-zip = Choisir un fichier .zip…
+ui-import-drop = Tu peux aussi déposer un fichier .zip ici.
+ui-import-path = Dossier sur cet ordinateur
+ui-import-path-hint = Le chemin complet d’un dossier, ou d’un fichier .zip.
+ui-import-selected-folder = { $n ->
+        [one] « { $name } » : { $n } fichier
+       *[other] « { $name } » : { $n } fichiers
+    }
+ui-import-selected-zip = « { $name } » ({ $size } Mo)
+ui-import-limits = Au plus 50 000 fichiers et 2 Go en tout, 50 Mo par fichier. Les fichiers et dossiers cachés (.obsidian, .git, .trash…) sont laissés de côté, et rien de ce qui existe déjà n’est remplacé.
+ui-import-start = Importer
+ui-import-sending = Envoi des fichiers : { $done } sur { $total }
+ui-import-sending-zip = Envoi de l’archive…
+ui-import-writing = Import en cours : { $done } sur { $total }
+ui-import-preparing = Lecture de la source…
+ui-import-keep-open = Garde cette fenêtre ouverte jusqu’à la fin de l’import.
+ui-import-done = { $n ->
+        [one] { $n } fichier importé dans « { $brain } ».
+       *[other] { $n } fichiers importés dans « { $brain } ».
+    }
+ui-import-failed = L’import s’est arrêté : { $reason }
+ui-import-partial = Ce qui a été importé avant reste dans le brain.
+ui-import-renamed = { $n ->
+        [one] { $n } fichier importé sous un autre nom
+       *[other] { $n } fichiers importés sous un autre nom
+    }
+ui-import-renamed-why = Un nom ne peut pas contenir : ? * " < > | ni finir par un point : ces caractères sont devenus « - », et deux fichiers n’ont jamais le même nom.
+ui-import-skipped = { $n ->
+        [one] { $n } fichier laissé de côté
+       *[other] { $n } fichiers laissés de côté
+    }
+ui-import-links-rewritten = { $n ->
+        [one] { $n } lien pointe maintenant vers le nouveau nom de sa note.
+       *[other] { $n } liens pointent maintenant vers le nouveau nom de leur note.
+    }
+ui-import-links-left = { $n ->
+        [one] { $n } lien vers une note renommée n’a pas pu être réécrit avec certitude et a été laissé tel quel, dans :
+       *[other] { $n } liens vers des notes renommées n’ont pas pu être réécrits avec certitude et ont été laissés tels quels, dans :
+    }
+ui-import-notion = C’est un export Notion : les identifiants à la fin des noms ont été retirés, et les liens suivent.
+ui-import-truncated = Seuls les premiers éléments de chaque liste sont affichés.
+ui-import-open = Ouvrir
+ui-import-reason-hidden = fichiers et dossiers cachés
+ui-import-reason-system = fichiers du système ou d’un éditeur
+ui-import-reason-unsafe-path = un chemin qui sort du dossier importé
+ui-import-reason-symlink = un lien symbolique
+ui-import-reason-encrypted = protégé par un mot de passe
+ui-import-reason-too-large = plus de 50 Mo
+ui-import-reason-invalid-name = aucun nom valide n’a pu être formé
+ui-import-reason-exists = ce nom est déjà pris dans le brain
+ui-import-reason-identical = déjà dans le brain, à l’identique
+ui-import-reason-forbidden = tu ne peux pas écrire là
+ui-import-reason-unreadable = n’a pas pu être lu
+ui-import-reason-not-received = n’a pas été envoyé
+ui-import-reason-other = laissé de côté
