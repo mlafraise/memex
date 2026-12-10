@@ -33,7 +33,7 @@ keyring = { version = "3", optional = true, features = ["apple-native", "windows
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["cookies"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
 futures-util = "0.3"
 tracing-subscriber.workspace = true
 rcgen = "0.13"

@@ -16,7 +16,7 @@ tempfile.workspace = true
 time.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 tokio = { workspace = true, optional = true }
-tokio-tungstenite = { version = "0.26", optional = true, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", optional = true, features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", optional = true }
 notify = { version = "8", optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }

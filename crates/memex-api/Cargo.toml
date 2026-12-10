@@ -33,7 +33,7 @@ memex-embed = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true
 reqwest = { workspace = true, features = ["cookies"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
 futures-util = "0.3"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
