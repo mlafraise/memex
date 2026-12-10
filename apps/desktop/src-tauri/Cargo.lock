@@ -3855,7 +3855,7 @@ version = "0.3.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "memex-auth",
  "memex-core",
@@ -3913,7 +3913,7 @@ name = "memex-auth"
 version = "0.3.0-rc.1"
 dependencies = [
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "hex",
  "memex-core",
  "memex-crypt",
@@ -3944,7 +3944,7 @@ version = "0.3.0-rc.1"
 dependencies = [
  "aes-siv",
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305",
  "hex",
  "hkdf",
@@ -4085,7 +4085,7 @@ dependencies = [
 name = "memex-sync"
 version = "0.3.0-rc.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "futures-util",
  "memex-core",
