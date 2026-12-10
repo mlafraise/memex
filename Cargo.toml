@@ -58,7 +58,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 blake3 = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 rand = "0.9"
 base64 = "0.22"
 hex = "0.4"

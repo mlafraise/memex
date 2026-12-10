@@ -1070,7 +1070,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3922,7 +3922,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tokio",
  "tracing",
  "url",
@@ -3949,7 +3949,7 @@ dependencies = [
  "hex",
  "hkdf",
  "rand 0.9.5",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tantivy",
  "thiserror 2.0.21",
  "x25519-dalek",
@@ -3991,7 +3991,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tar",
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -4032,7 +4032,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "url",
