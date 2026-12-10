@@ -70,7 +70,7 @@ url = "2"
 clap = { version = "4", features = ["derive", "env"] }
 toml = "0.8"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
-argon2 = "0.5"
+argon2 = "0.6"
 hkdf = "0.12"
 chacha20poly1305 = "0.10"
 aes-siv = "0.7"
