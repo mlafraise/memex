@@ -21,17 +21,28 @@ of a user, with exactly that user's rights — never more.
 - **Search by meaning, on your server.** Optional semantic search with a
   multilingual model that runs inside the binary: a question in French finds
   a note written in English, and nothing is sent to any outside service.
+- **A memory that forgets gently.** Archive a note or a few lines of it, or
+  say which note replaces it: outdated content leaves search and what AIs
+  read, and stays in the file, restorable. Nothing is archived or deleted
+  automatically. Search can be limited to a folder.
+- **The assistant's memory, not one more tool.** The server tells a
+  connected AI to recall before answering and to write down what is worth
+  keeping; a `Profile.md` note says who you are. Plugins for Claude Code and
+  Codex set it all up.
+- **Made to be embedded.** Scoped API keys, one-time login links, framing by
+  the sites you list, an embedded mode, a change feed, signed webhooks and
+  an OpenAPI description. All off until you turn them on.
 - **English and French** out of the box, built to take more languages.
 
 - **Apps that work offline.** The desktop app (Linux, macOS, Windows) keeps a
   copy of your brains as plain folders on your disk and syncs them in real
   time, merging concurrent edits. The same app builds for Android and iOS.
 
-> Status: 0.1.0, the first public release. The server, installer, web UI,
-> MCP + OAuth, members, rights, invitations, visual history and semantic
-> search are in place. The desktop apps for Windows and macOS are in beta
-> and their builds are not signed yet; signed builds wait for the signing
-> certificates described in
+> Status: 0.1.0 is the latest stable release; 0.3.0 is in pre-release and
+> adds soft forgetting, search in a folder, the assistant's memory, the
+> plugins and the integrations above. The desktop apps for Windows and
+> macOS are in beta and their builds are not signed yet; signed builds wait
+> for the signing certificates described in
 > [docs/desktop-release.md](docs/desktop-release.md) and
 > [docs/mobile.md](docs/mobile.md).
 
@@ -162,7 +173,7 @@ models/<id>/        embedding model of semantic search, when enabled
 ## Documentation
 
 - [Installation](docs/install.md) · [Backups](docs/backup.md) · [Updates](docs/updates.md)
-- [Connecting AIs over MCP](docs/mcp.md) · [Plugins for Claude Code and Codex](docs/plugins.md)
+- [Connecting AIs over MCP](docs/mcp.md) · [Plugins for Claude Code and Codex](docs/plugins.md) · [Integrations](docs/integrations.md)
 - [Notifications](docs/notifications.md)
 - [Hosting for other people](docs/hosting.md): open sign-ups, quotas, privacy
 - [Semantic search](docs/semantic-search.md)
