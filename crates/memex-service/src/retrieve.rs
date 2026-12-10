@@ -554,6 +554,32 @@ impl Service {
         Ok(links)
     }
 
+    /// The links of `brain` as `access` resolves them: among the files it
+    /// can read, as if the others did not exist. A hidden file that would
+    /// win the resolution must not make a link to a readable note vanish,
+    /// which would tell that the hidden file exists. The cache holds the
+    /// links resolved among all files; it serves whoever reads them all.
+    fn resolved_links_for(&self, brain: &Brain, access: &Access) -> Result<ResolvedLinks> {
+        let mut files = self.store.list_files(&brain.id)?;
+        let all = files.len();
+        files.retain(|f| access.can_read(&f.path));
+        if files.len() == all {
+            return self.resolved_links(brain);
+        }
+        let resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
+        let links = self
+            .store
+            .all_links(&brain.id)?
+            .into_iter()
+            .filter(|(src, _)| access.can_read(src))
+            .filter_map(|(src, target)| {
+                let dst = resolver.resolve(&src, &target).filter(|dst| *dst != src)?;
+                Some((src, dst))
+            })
+            .collect();
+        Ok(Arc::new(links))
+    }
+
     /// For each of `paths`, up to `per_note` readable notes it links to
     /// (first) or that link to it, each group sorted by path.
     fn neighbors(
@@ -563,7 +589,7 @@ impl Service {
         paths: &[&str],
         per_note: usize,
     ) -> Result<HashMap<String, Vec<Neighbor>>> {
-        let links = self.resolved_links(brain)?;
+        let links = self.resolved_links_for(brain, access)?;
         let index = self.index(brain)?;
         let mut out = HashMap::new();
         for path in paths.iter().filter(|path| access.can_read(path)) {

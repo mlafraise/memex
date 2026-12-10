@@ -55,7 +55,7 @@ WorkingDirectory={data_dir}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
-UMask=0027
+UMask=0077
 
 # Hardening. The data directory is the only writable location; it also holds
 # the binary ({data_dir}/bin) so that self-updates work.

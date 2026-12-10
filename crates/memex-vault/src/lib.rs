@@ -10,6 +10,10 @@
 //!
 //! This crate knows nothing about users or rights; callers must authorize
 //! first. It does guarantee that no operation escapes the brain folder.
+//!
+//! A server opens its vaults as private ([`VaultOptions`]): what they create
+//! is then readable by the account running Memex only. The desktop app does
+//! not, since its brain folders are the user's own, shared with other tools.
 
 mod compact;
 mod history;
@@ -21,9 +25,11 @@ pub use history::Author;
 pub use merge::{merge3, MergeOutcome};
 
 use history::History;
+use memex_core::path::join_under;
 use memex_core::{Error, NotePath, Result, MAX_FILE_SIZE};
 use memex_crypt::BrainCipher;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -68,6 +74,16 @@ pub struct DiskEntry {
     pub size: u64,
 }
 
+/// How a vault creates files and folders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VaultOptions {
+    /// Folders are created with mode 0700 and files with mode 0600 (Unix),
+    /// whatever the umask of the process: nothing the vault writes is
+    /// readable by another account of the machine. Without it, files get
+    /// the usual 0644 and folders what the umask gives.
+    pub private: bool,
+}
+
 pub struct Vault {
     root: PathBuf,
     history: History,
@@ -75,24 +91,40 @@ pub struct Vault {
     write_lock: Mutex<()>,
     /// Set for an encrypted brain.
     cipher: Option<Arc<BrainCipher>>,
+    options: VaultOptions,
+    /// Files and folders already reported as left out by [`Vault::scan`],
+    /// so that each is logged once and not at every listing.
+    reported: Mutex<HashSet<String>>,
 }
 
 impl Vault {
     /// Opens the brain stored in `root`, creating the folder and its history
     /// repository (`git_dir`) if needed.
     pub fn open(root: &Path, git_dir: &Path) -> Result<Vault> {
-        Self::open_with(root, git_dir, None)
+        Self::open_with(root, git_dir, None, VaultOptions::default())
     }
 
     /// Opens an encrypted brain: names and contents go through `cipher`.
     pub fn open_sealed(root: &Path, git_dir: &Path, cipher: Arc<BrainCipher>) -> Result<Vault> {
-        Self::open_with(root, git_dir, Some(cipher))
+        Self::open_with(root, git_dir, Some(cipher), VaultOptions::default())
     }
 
-    fn open_with(root: &Path, git_dir: &Path, cipher: Option<Arc<BrainCipher>>) -> Result<Vault> {
-        fs::create_dir_all(root)?;
+    /// Opens a brain, encrypted when `cipher` is given, with `options`.
+    pub fn open_with(
+        root: &Path,
+        git_dir: &Path,
+        cipher: Option<Arc<BrainCipher>>,
+        options: VaultOptions,
+    ) -> Result<Vault> {
+        create_dirs(root, options.private)?;
         let root = root.canonicalize()?;
-        Ok(Vault { root, history: History::open(git_dir)?, write_lock: Mutex::new(()), cipher })
+        let history = History::open(git_dir)?;
+        if options.private {
+            // Also for folders made before the vault was private.
+            make_private(&root)?;
+            make_private(git_dir)?;
+        }
+        Ok(Vault { root, history, write_lock: Mutex::new(()), cipher, options, reported: Mutex::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -132,6 +164,8 @@ impl Vault {
     }
 
     fn resolve_stored(&self, stored: &str) -> Result<PathBuf> {
+        // Whatever the name is, where it leads is below the root.
+        let target = join_under(&self.root, stored)?;
         let mut full = self.root.clone();
         for seg in stored.split('/').filter(|s| !s.is_empty()) {
             full.push(seg);
@@ -142,7 +176,7 @@ impl Vault {
                 _ => {}
             }
         }
-        Ok(full)
+        Ok(target)
     }
 
     pub fn read(&self, path: &NotePath) -> Result<Vec<u8>> {
@@ -168,7 +202,7 @@ impl Vault {
         if full.is_file() {
             return Err(Error::conflict("error-exists", "a file with this name already exists"));
         }
-        fs::create_dir_all(full)?;
+        create_dirs(&full, self.options.private)?;
         Ok(())
     }
 
@@ -273,7 +307,7 @@ impl Vault {
 
         for (op, full) in stored.iter().zip(&targets) {
             match &op.bytes {
-                Some(bytes) => write_atomic(full, bytes)?,
+                Some(bytes) => write_atomic(full, bytes, self.options.private)?,
                 None => match fs::remove_file(full) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -319,6 +353,11 @@ impl Vault {
     /// Recursively lists files and folders, sorted by path. Symlinks and
     /// reserved names are skipped.
     ///
+    /// So is anything whose name is not a valid [`NotePath`] (a name with
+    /// `:` or `?`, `NUL.md`…, which a file made outside of Memex, or by an
+    /// older version, can have): it stays on disk untouched, is not part of
+    /// the brain, and is logged once so that someone can rename it.
+    ///
     /// In an encrypted brain, what does not carry an encrypted name is not
     /// part of the brain and is skipped the same way; sizes are those of
     /// the stored files.
@@ -342,7 +381,8 @@ impl Vault {
                 },
             };
             let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-            if NotePath::parse(&rel).is_err() {
+            if let Err(e) = NotePath::parse(&rel) {
+                self.report_left_out(&name, &rel, &e);
                 continue;
             }
             let ft = entry.file_type()?;
@@ -363,17 +403,68 @@ impl Vault {
     }
 }
 
+impl Vault {
+    /// Logs, once per name, that `rel` is on disk but not in the brain.
+    /// Names Memex reserves or writes itself are expected and say nothing.
+    fn report_left_out(&self, name: &str, rel: &str, why: &Error) {
+        let lower = name.to_ascii_lowercase();
+        if [".git", ".memex", ".trash"].contains(&lower.as_str()) || name.starts_with(".memex-tmp-") {
+            return;
+        }
+        if self.reported.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.to_string()) {
+            tracing::warn!(
+                "{} is left out of the brain: its name is not allowed ({}). \
+                 Rename it on disk to make it visible.",
+                self.root.join(rel).display(),
+                why.message
+            );
+        }
+    }
+}
+
+/// Creates `dir` and its missing parents; closed to other accounts when
+/// `private`.
+fn create_dirs(dir: &Path, private: bool) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    builder.create(dir)
+}
+
+/// Removes the rights of the group and of others on `path`.
+fn make_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Writes `bytes` to `dest` through a temporary file and an atomic rename.
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic(dest: &Path, bytes: &[u8], private: bool) -> Result<()> {
     let dir = dest.parent().ok_or_else(|| Error::internal("file has no parent directory"))?;
-    fs::create_dir_all(dir)?;
+    create_dirs(dir, private)?;
     let mut tmp = tempfile::Builder::new().prefix(".memex-tmp-").tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
+        // Set explicitly: the umask of the process has no say.
+        let mode = if private { 0o600 } else { 0o644 };
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
     }
     tmp.persist(dest).map_err(|e| Error::internal(e.error))?;
     Ok(())
@@ -527,6 +618,78 @@ mod tests {
         assert!(v.create_dir(&p("a")).is_err());
         // Nothing was committed by the failed attempts.
         assert_eq!(v.commit_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn names_that_are_not_allowed_are_left_out_of_a_scan_and_untouched() {
+        let (_d, v) = vault();
+        v.apply(&[FileOp::Put { path: p("dir/ok.md"), bytes: b"ok".to_vec() }], &author(), "m").unwrap();
+        // Made outside of Memex, or by a version that allowed these names.
+        // (None of them can be created on Windows, where they mean something
+        // else; the scan is the same code there.)
+        #[cfg(unix)]
+        {
+            fs::write(v.root().join("Meeting: plan.md"), "kept").unwrap();
+            fs::write(v.root().join("dir/what?.md"), "kept").unwrap();
+            fs::write(v.root().join("NUL.md"), "kept").unwrap();
+            fs::create_dir(v.root().join("a*b")).unwrap();
+            fs::write(v.root().join("a*b/inside.md"), "kept").unwrap();
+        }
+        let seen: Vec<_> = v.scan().unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(seen, vec!["dir", "dir/ok.md"]);
+        // Scanning twice reports each name once.
+        v.scan().unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(v.reported.lock().unwrap().len(), 4);
+            for kept in ["Meeting: plan.md", "dir/what?.md", "NUL.md", "a*b/inside.md"] {
+                assert_eq!(fs::read(v.root().join(kept)).unwrap(), b"kept");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_name_cannot_leave_the_root() {
+        let (d, v) = vault();
+        for bad in ["../outside.md", "a/../../outside.md", "..", "a/./b"] {
+            assert!(v.resolve_stored(bad).is_err(), "{bad}");
+        }
+        assert!(v.resolve_stored("a/b.md").unwrap().starts_with(v.root()));
+        assert!(!d.path().join("outside.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_vault_is_closed_to_other_accounts() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, git) = (dir.path().join("brain"), dir.path().join("history.git"));
+        // A folder from before, open to everyone, with a file in it.
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let v = Vault::open_with(&root, &git, None, VaultOptions { private: true }).unwrap();
+        v.apply(&[FileOp::Put { path: p("a/b/note.md"), bytes: b"x".to_vec() }], &author(), "m").unwrap();
+        v.create_dir(&p("empty/sub")).unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&git), 0o700);
+        for folder in ["a", "a/b", "empty", "empty/sub"] {
+            assert_eq!(mode(&root.join(folder)), 0o700, "{folder}");
+        }
+        assert_eq!(mode(&root.join("a/b/note.md")), 0o600);
+        // Rewriting keeps it closed.
+        v.apply(&[FileOp::Put { path: p("a/b/note.md"), bytes: b"y".to_vec() }], &author(), "m").unwrap();
+        assert_eq!(mode(&root.join("a/b/note.md")), 0o600);
+
+        // Without the option nothing is tightened: the folder is the
+        // user's own, and other tools read it.
+        let (root, git) = (dir.path().join("shared"), dir.path().join("shared.git"));
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let v = Vault::open(&root, &git).unwrap();
+        v.apply(&[FileOp::Put { path: p("note.md"), bytes: b"x".to_vec() }], &author(), "m").unwrap();
+        assert_eq!(mode(&root), 0o755);
+        assert_eq!(mode(&root.join("note.md")), 0o644);
     }
 
     fn sealed() -> (tempfile::TempDir, Vault, Arc<BrainCipher>) {

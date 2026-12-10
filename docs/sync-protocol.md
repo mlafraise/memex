@@ -60,7 +60,13 @@ removes its copy (unless it was modified locally).
 `owner`) on the root and on every folder where it changes; the level of any
 path is that of the longest listed folder containing it, as for grants. A
 replica uses it to know what it may write, and to tell a file that was
-deleted from one that became invisible. The field was added without
+deleted from one that became invisible. A folder the caller is denied
+(`none`) is listed only when a readable folder is listed below it; any
+other denied folder is left out, so that the list does not give away the
+names of hidden folders. A path in such a folder therefore resolves to the
+level of the folder above: the server still serves nothing of it, and
+refuses what a client writes there (404), which a client treats like any
+refused edit. The field was added without
 changing `protocol`: a server that predates it omits it, and clients then
 fall back to `roots` (readable or not, nothing about writing).
 
@@ -75,6 +81,13 @@ fall back to `roots` (readable or not, nothing about writing).
 Changes after `since`, oldest first, filtered by rights. `cursor` is the
 value to pass next time; it advances even when every change was filtered
 out. A rename appears as a `delete` and a `put` with the same hash.
+
+Below the `owner` level of a path, the changes of its earlier lives are
+left out: of a path that was emptied (deleted or moved away) the caller
+gets nothing older than the latest `delete` when a file stands there
+again, and that `delete` alone when the path is empty. A client that
+reads from `since=0` ends with the same files as one that followed the
+log all along, or took a snapshot.
 
 Each change may also carry, all optional and added without changing
 `protocol` (older servers omit them, older clients ignore them):
@@ -96,7 +109,8 @@ entries carry `author_name` and `at` of the last change only.
 ### `GET /blob?path=<path>&hash=<hash>`
 
 Raw content of `path` at version `hash` (the current one or any past one).
-Rights are checked on the path.
+Rights are checked on the path. Below the `owner` level, a past version is
+one written since the path was last emptied.
 
 ### `POST /push`
 
@@ -182,6 +196,20 @@ corrupt one means "no state" (snapshot, then compare with the disk).
 Never synced: paths the server refuses, `.DS_Store`, `Thumbs.db`, `*.swp`,
 `*.tmp`, `~$*`, `.~lock.*`, `.obsidian/workspace*.json`, symbolic links,
 and files over the size limit (reported, left in place).
+
+A file or a folder whose name is not allowed (`: < > " | ? *`, a Windows
+device name such as `NUL.md`, a trailing dot: see
+[security](security.md#files)) is left where it is and reported with
+`error-path-invalid`, on whichever side it is found: a local one is not
+uploaded, one announced by a server is not downloaded, and neither is ever
+taken for a deletion. The rest of the pass goes on.
+
+The reference client bounds what it reads from a server: a file is copied
+to disk as it arrives and refused past 51 MB (the 50 MB limit and a
+margin), reported as `error-too-large` for that file alone; a JSON answer
+is refused past 256 MB (`error-response-too-large`, the pass fails). A
+snapshot weighs about 200 to 270 bytes per file, 10 to 13.5 MB for 50 000
+files.
 
 ## Live updates
 

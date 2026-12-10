@@ -185,7 +185,7 @@ impl Store {
         Self::init(Connection::open_in_memory().map_err(db_err)?)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(mut conn: Connection) -> Result<Store> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -215,7 +215,8 @@ impl Store {
                     counters.rights.fetch_add(1, Ordering::SeqCst);
                 }
             }
-        }));
+        }))
+        .map_err(db_err)?;
         let store = Store {
             conn: Mutex::new(conn),
             epochs,

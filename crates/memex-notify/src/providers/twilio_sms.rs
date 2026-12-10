@@ -1,6 +1,7 @@
 //! SMS through [Twilio](https://www.twilio.com/docs/messaging/api/message-resource).
 
 use super::twilio_common::{Account, DEFAULT_API_BASE};
+use crate::outgoing::Policy;
 use crate::{validate_address, AddressKind, Channel, FieldSpec, Message, NotifyError, ProviderSpec};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -24,8 +25,8 @@ struct TwilioSms {
 }
 
 /// Builds the channel from its JSON configuration.
-pub fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
-    let account = Account::from_config(&SPEC, config)?;
+pub fn build(config: &Value, policy: Policy) -> Result<Box<dyn Channel>, NotifyError> {
+    let account = Account::from_config(&SPEC, config, policy)?;
     let from = sender(&account.from)?;
     Ok(Box::new(TwilioSms { account, from }))
 }
@@ -61,8 +62,15 @@ impl Channel for TwilioSms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::OPEN;
     use crate::test_support::{sample_message, MockServer};
     use serde_json::json;
+
+    /// Tests talk to a server on this machine, as an operator who allowed
+    /// private destinations would.
+    fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+        super::build(config, OPEN)
+    }
 
     fn config(server: &MockServer) -> Value {
         json!({ "account_sid": "AC123", "auth_token": "tok3n", "from": "+1 555 123 4567", "api_base": server.url })

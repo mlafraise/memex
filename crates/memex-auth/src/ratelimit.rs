@@ -9,12 +9,27 @@ use std::time::{Duration, Instant};
 pub struct RateLimiter {
     max: usize,
     window: Duration,
-    hits: Mutex<HashMap<String, Vec<Instant>>>,
+    hits: Mutex<Hits>,
+}
+
+/// Keys past which expired ones are swept out.
+const SWEEP_ABOVE: usize = 10_000;
+/// The sweep reads every key: not more often than this.
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// Keys a limiter holds at most. Whoever sends from enough addresses to
+/// get there is refused under any new key until some expire: memory stays
+/// bounded, and filling the table does not buy unlimited attempts.
+const MAX_KEYS: usize = 100_000;
+
+#[derive(Default)]
+struct Hits {
+    by_key: HashMap<String, Vec<Instant>>,
+    swept: Option<Instant>,
 }
 
 impl RateLimiter {
     pub fn new(max: usize, window: Duration) -> Self {
-        RateLimiter { max, window, hits: Mutex::new(HashMap::new()) }
+        RateLimiter { max, window, hits: Mutex::new(Hits::default()) }
     }
 
     /// Records an attempt. Returns false when the caller is over the limit.
@@ -31,10 +46,16 @@ impl RateLimiter {
     /// none of them has failed yet.
     pub fn take(&self, key: &str, max: usize, window: Duration) -> Option<Instant> {
         let now = Instant::now();
-        let mut hits = self.hits.lock().unwrap_or_else(|p| p.into_inner());
-        if hits.len() > 10_000 {
+        let mut guard = self.hits.lock().unwrap_or_else(|p| p.into_inner());
+        let Hits { by_key: hits, swept } = &mut *guard;
+        let due = swept.is_none_or(|at| now.duration_since(at) >= SWEEP_EVERY);
+        if hits.len() > SWEEP_ABOVE && (due || hits.len() >= MAX_KEYS) {
             let keep = window.max(self.window);
             hits.retain(|_, v| v.last().map(|t| now.duration_since(*t) < keep).unwrap_or(false));
+            *swept = Some(now);
+        }
+        if hits.len() >= MAX_KEYS && !hits.contains_key(key) {
+            return None;
         }
         let entry = hits.entry(key.to_string()).or_default();
         entry.retain(|t| now.duration_since(*t) < window);
@@ -50,10 +71,10 @@ impl RateLimiter {
     /// Forgets one attempt recorded by [`RateLimiter::take`].
     pub fn give_back(&self, key: &str, taken: Instant) {
         let mut hits = self.hits.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = hits.get_mut(key) {
+        if let Some(entry) = hits.by_key.get_mut(key) {
             entry.retain(|t| *t != taken);
             if entry.is_empty() {
-                hits.remove(key);
+                hits.by_key.remove(key);
             }
         }
     }
@@ -62,14 +83,15 @@ impl RateLimiter {
     pub fn blocked(&self, key: &str) -> bool {
         let now = Instant::now();
         let hits = self.hits.lock().unwrap_or_else(|p| p.into_inner());
-        hits.get(key)
+        hits.by_key
+            .get(key)
             .map(|v| v.iter().filter(|t| now.duration_since(**t) < self.window).count() >= self.max)
             .unwrap_or(false)
     }
 
     /// Forgets a key (after a successful login, for instance).
     pub fn reset(&self, key: &str) {
-        self.hits.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+        self.hits.lock().unwrap_or_else(|p| p.into_inner()).by_key.remove(key);
     }
 }
 
@@ -155,6 +177,26 @@ mod tests {
         }
         assert!(!known.knows("ada@example.test", "10.0.0.1"));
         assert!(known.knows("ada@example.test", "10.0.1.0"));
+    }
+
+    #[test]
+    fn the_table_of_keys_is_bounded() {
+        let rl = RateLimiter::new(5, Duration::from_millis(1500));
+        for i in 0..MAX_KEYS {
+            assert!(rl.check(&format!("k{i}")), "key {i}");
+        }
+        let held = || rl.hits.lock().unwrap().by_key.len();
+        assert_eq!(held(), MAX_KEYS);
+        // Full of keys that still count: a new one is refused and not
+        // stored, a known one goes on as before.
+        assert!(!rl.check("one-more"));
+        assert!(!rl.check("and-another"));
+        assert_eq!(held(), MAX_KEYS);
+        assert!(rl.check(&format!("k{}", MAX_KEYS - 1)));
+        // Once they have expired they make room.
+        std::thread::sleep(Duration::from_millis(1600));
+        assert!(rl.check("one-more"));
+        assert_eq!(held(), 1);
     }
 
     #[test]

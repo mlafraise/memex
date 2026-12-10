@@ -17,10 +17,18 @@
 //!
 //! Nothing is remembered about encrypted brains: their events are judged
 //! with the database and the keys of the session, each time.
+//!
+//! The number of streams is bounded, per user and for the instance (see
+//! [`crate::hub::Seat`]). One stream too many is refused at the handshake
+//! with `429` and `error-too-many-streams`, before anything is upgraded:
+//! clients then back off as they do for any failed connection, where a
+//! socket accepted and closed at once would make them reconnect in a loop.
+//! A socket that no longer answers pings is closed, so that connections
+//! lost without a goodbye do not keep their seats.
 
 use crate::error::ApiError;
 use crate::extract::{authenticate, bearer, csrf_safe, same_origin, Caller};
-use crate::hub::Next;
+use crate::hub::{Full, Next, Seat};
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -28,7 +36,7 @@ use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use memex_auth::accounts;
 use memex_core::perm::Access;
-use memex_core::{Error, Principal, Role};
+use memex_core::{Error, ErrorKind, Principal, Role};
 use memex_service::Event;
 use memex_store::Epochs;
 use std::collections::HashMap;
@@ -36,6 +44,10 @@ use std::time::Duration;
 
 /// Brains whose rights one socket remembers.
 const REMEMBERED_BRAINS: usize = 256;
+/// Time between two pings.
+const PING_EVERY: Duration = Duration::from_secs(25);
+/// A socket silent for this long (three pings without a pong) is gone.
+const SILENCE: Duration = Duration::from_secs(80);
 
 pub async fn events(
     State(state): State<AppState>,
@@ -56,7 +68,16 @@ pub async fn events(
     // First-party sessions only: an AI client or an API key follows a
     // brain through its change feed instead.
     let caller = caller.first_party()?;
-    Ok(ws.on_upgrade(move |socket| stream(state, headers, caller.principal.user_id, socket)))
+    // Taken now and held by the stream: a handshake that is never
+    // completed gives it back when the closure below is dropped.
+    let seat = state.events.seat(&caller.principal.user_id).map_err(|full| {
+        let message = match full {
+            Full::User => "too many event streams are open for this account",
+            Full::Instance => "too many event streams are open on this server",
+        };
+        ApiError(Error::new(ErrorKind::RateLimited, "error-too-many-streams", message))
+    })?;
+    Ok(ws.on_upgrade(move |socket| stream(state, headers, seat, socket)))
 }
 
 /// Who is listening *now*, from the credentials presented at the handshake.
@@ -226,10 +247,25 @@ async fn judge(
     }
 }
 
-async fn stream(state: AppState, headers: HeaderMap, user_id: String, mut socket: WebSocket) {
-    let mut events = state.events.subscribe(&state.svc, &user_id);
+async fn stream(state: AppState, headers: HeaderMap, seat: Seat, socket: WebSocket) {
+    stream_with(state, headers, seat, socket, PING_EVERY, SILENCE).await
+}
+
+/// [`stream`] with its two delays given, so that tests need not wait for
+/// the real ones.
+pub(crate) async fn stream_with(
+    state: AppState,
+    headers: HeaderMap,
+    seat: Seat,
+    mut socket: WebSocket,
+    ping_every: Duration,
+    silence: Duration,
+) {
+    let mut events = state.events.subscribe(&state.svc, seat);
     let mut known: Option<Known> = None;
-    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    let mut ping = tokio::time::interval(ping_every);
+    // When the other end was last heard: any frame counts, a pong included.
+    let mut heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
             next = events.next() => {
@@ -255,14 +291,17 @@ async fn stream(state: AppState, headers: HeaderMap, user_id: String, mut socket
                 let alive = tokio::task::spawn_blocking(move || listener(&st, &h).is_some())
                     .await
                     .unwrap_or(false);
-                if !alive || socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                // A connection cut without a goodbye still accepts what is
+                // written to it for a long time: only its silence tells.
+                let gone = heard.elapsed() > silence;
+                if !alive || gone || socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => heard = tokio::time::Instant::now(),
                 }
             }
         }

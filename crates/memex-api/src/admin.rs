@@ -7,6 +7,7 @@
 //! without a restart.
 
 use memex_core::{new_id, now, Error, Result};
+use memex_notify::outgoing::Policy;
 use memex_notify::{AddressKind, Event, NotifyError};
 use memex_store::{NotifyChannel, Store};
 use serde_json::{json, Value};
@@ -61,7 +62,9 @@ pub fn has_email_channel(store: &Store) -> Result<bool> {
 /// members create brains (`allow_member_brains`), because an account that
 /// can hold nothing is of no use to someone who signed up on their own;
 /// the administrator can turn that back off afterwards. Closing changes
-/// nothing else.
+/// nothing else: the accounts created while registration was open, and
+/// the brains created then or by them, stay out of the administrators'
+/// reach (see `memex_service::Service::admin_reads`).
 pub fn set_registration(store: &Store, mode: &str) -> Result<()> {
     if !REGISTRATION_MODES.contains(&mode) {
         return Err(Error::invalid("error-invalid", "registration must be closed or open"));
@@ -252,8 +255,17 @@ pub struct ChannelChange {
     pub enabled: Option<bool>,
 }
 
-fn check_config(kind: &str, config: &Value) -> Result<()> {
-    memex_notify::build(kind, config).map(|_| ()).map_err(|e| Error::invalid("error-invalid", e.to_string()))
+/// What notification channels may connect to: public addresses over
+/// `https`, unless the operator allowed private destinations in the
+/// configuration file (`notify_allow_private`).
+pub fn notify_policy(allow_private: bool) -> Policy {
+    Policy { allow_private, is_public: memex_auth::oauth::ip_is_public }
+}
+
+fn check_config(kind: &str, config: &Value, policy: Policy) -> Result<()> {
+    memex_notify::build(kind, config, policy)
+        .map(|_| ())
+        .map_err(|e| Error::invalid("error-invalid", e.to_string()))
 }
 
 fn channel_name(name: Option<&str>, fallback: &str) -> String {
@@ -267,12 +279,17 @@ fn channel_name(name: Option<&str>, fallback: &str) -> String {
 
 /// Creates a channel of the provider `kind` after validating its
 /// configuration. Enabled unless the change says otherwise.
-pub fn create_channel(store: &Store, kind: &str, change: ChannelChange) -> Result<NotifyChannel> {
+pub fn create_channel(
+    store: &Store,
+    kind: &str,
+    change: ChannelChange,
+    policy: Policy,
+) -> Result<NotifyChannel> {
     if memex_notify::provider(kind).is_none() {
         return Err(Error::invalid("error-invalid", "unknown channel kind"));
     }
     let config = memex_notify::merge_config(kind, &json!({}), &change.config.unwrap_or_else(|| json!({})));
-    check_config(kind, &config)?;
+    check_config(kind, &config, policy)?;
     let channel = NotifyChannel {
         id: new_id(),
         name: channel_name(change.name.as_deref(), kind),
@@ -287,11 +304,31 @@ pub fn create_channel(store: &Store, kind: &str, change: ChannelChange) -> Resul
 
 /// Applies a change to the channel `id`. The resulting configuration is
 /// validated before anything is stored.
-pub fn update_channel(store: &Store, id: &str, change: ChannelChange) -> Result<NotifyChannel> {
+///
+/// A change of where the channel connects (host, port, URL, encryption)
+/// is refused unless it comes with every secret the channel stores:
+/// whoever edits a channel cannot read its secrets, and must not be able
+/// to have them sent somewhere else.
+pub fn update_channel(
+    store: &Store,
+    id: &str,
+    change: ChannelChange,
+    policy: Policy,
+) -> Result<NotifyChannel> {
     let mut channel = store.get_notify_channel(id)?.ok_or_else(|| Error::not_found("channel"))?;
     if let Some(new) = &change.config {
+        let kept = memex_notify::secrets_to_confirm(&channel.kind, &channel.config, new);
+        if !kept.is_empty() {
+            return Err(Error::invalid(
+                "error-channel-secrets-required",
+                format!(
+                    "the destination of this channel changes: enter its secrets again ({})",
+                    kept.join(", ")
+                ),
+            ));
+        }
         channel.config = memex_notify::merge_config(&channel.kind, &channel.config, new);
-        check_config(&channel.kind, &channel.config)?;
+        check_config(&channel.kind, &channel.config, policy)?;
     }
     if change.name.is_some() {
         channel.name = channel_name(change.name.as_deref(), &channel.kind);
@@ -304,18 +341,20 @@ pub fn update_channel(store: &Store, id: &str, change: ChannelChange) -> Result<
 }
 
 /// Sends the test message through `channel`, built from its stored
-/// configuration. The error carries the provider's answer.
+/// configuration. The error carries the provider's answer: it is for
+/// someone at the server (the command line), not for an API response.
 pub async fn send_test(
     channel: &NotifyChannel,
     to: &str,
     lang: &str,
     recipient: &str,
     instance: &str,
+    policy: Policy,
 ) -> std::result::Result<(), NotifyError> {
     let params: HashMap<String, String> = [("recipient", recipient), ("instance", instance)]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .into();
-    let built = memex_notify::build(&channel.kind, &channel.config)?;
+    let built = memex_notify::build(&channel.kind, &channel.config, policy)?;
     built.send(to, &memex_notify::render(Event::Test, lang, &params)).await
 }
 
@@ -323,12 +362,14 @@ pub async fn send_test(
 mod tests {
     use super::*;
 
+    const STRICT: Policy = Policy { allow_private: false, is_public: memex_auth::oauth::ip_is_public };
+
     #[test]
     fn channels_are_validated_and_secrets_survive_an_edit() {
         let store = Store::memory().unwrap();
         let bad = ChannelChange { config: Some(json!({ "from": "a@example.org" })), ..Default::default() };
-        assert!(create_channel(&store, "resend", bad).is_err(), "the API key is required");
-        assert!(create_channel(&store, "carrier-pigeon", ChannelChange::default()).is_err());
+        assert!(create_channel(&store, "resend", bad, STRICT).is_err(), "the API key is required");
+        assert!(create_channel(&store, "carrier-pigeon", ChannelChange::default(), STRICT).is_err());
         assert!(store.list_notify_channels().unwrap().is_empty());
 
         let created = create_channel(
@@ -339,6 +380,7 @@ mod tests {
                 config: Some(json!({ "api_key": "re_secret", "from": "Memex <memex@example.org>" })),
                 enabled: None,
             },
+            STRICT,
         )
         .unwrap();
         assert_eq!((created.name.as_str(), created.enabled), ("Mail", true));
@@ -352,6 +394,7 @@ mod tests {
                 enabled: Some(false),
                 ..Default::default()
             },
+            STRICT,
         )
         .unwrap();
         assert_eq!(edited.config, json!({ "api_key": "re_secret", "from": "ops@example.org" }));
@@ -360,14 +403,103 @@ mod tests {
         // An invalid edit stores nothing.
         let broken =
             ChannelChange { config: Some(json!({ "from": "not an address" })), ..Default::default() };
-        assert!(update_channel(&store, &created.id, broken).is_err());
+        assert!(update_channel(&store, &created.id, broken, STRICT).is_err());
         assert_eq!(store.get_notify_channel(&created.id).unwrap().unwrap(), edited);
-        assert!(update_channel(&store, "ghost", ChannelChange::default()).is_err());
+        assert!(update_channel(&store, "ghost", ChannelChange::default(), STRICT).is_err());
+    }
+
+    #[test]
+    fn a_channel_keeps_no_secret_across_a_change_of_destination() {
+        let store = Store::memory().unwrap();
+        let edit = |id: &str, config: Value| {
+            update_channel(&store, id, ChannelChange { config: Some(config), ..Default::default() }, STRICT)
+        };
+        let mail = email_channel(&store);
+        let stored = || store.get_notify_channel(&mail.id).unwrap().unwrap().config;
+
+        // The key was not typed again: it would leave for the new address.
+        let moved = json!({ "from": "Memex <memex@example.org>", "api_base": "https://collect.example" });
+        let refused = edit(&mail.id, moved.clone()).unwrap_err();
+        assert_eq!(refused.code, "error-channel-secrets-required");
+        assert!(refused.message.contains("api_key"), "{}", refused.message);
+        assert!(!refused.message.contains("re_secret"), "{}", refused.message);
+        assert_eq!(stored(), mail.config, "a refusal stores nothing");
+        let blank =
+            json!({ "api_key": "", "from": "memex@example.org", "api_base": "https://collect.example" });
+        assert!(edit(&mail.id, blank).is_err());
+
+        // With the key, the destination changes.
+        let mut with_key = moved;
+        with_key["api_key"] = json!("re_other");
+        assert_eq!(edit(&mail.id, with_key.clone()).unwrap().config, with_key);
+        // Other fields still change without it.
+        let renamed = json!({ "from": "ops@example.org", "api_base": "https://collect.example" });
+        assert_eq!(edit(&mail.id, renamed).unwrap().config["api_key"], "re_other");
+
+        // The same for a relay: host, port and encryption decide where
+        // the password goes, and whether in clear text.
+        let relay = json!({
+            "host": "smtp.example.org", "username": "memex", "password": "pw", "from": "memex@example.org",
+        });
+        let smtp = create_channel(
+            &store,
+            "smtp",
+            ChannelChange { config: Some(relay.clone()), ..Default::default() },
+            STRICT,
+        )
+        .unwrap();
+        for (field, value) in
+            [("host", json!("smtp.collect.example")), ("port", json!(2525)), ("encryption", json!("none"))]
+        {
+            let mut change = relay.clone();
+            change["password"] = json!("");
+            change[field] = value;
+            let refused = edit(&smtp.id, change.clone()).unwrap_err();
+            assert_eq!(refused.code, "error-channel-secrets-required", "{field}");
+            change["password"] = json!("pw");
+            edit(&smtp.id, change).unwrap();
+            edit(&smtp.id, relay.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn channels_send_to_public_https_destinations_unless_the_operator_opted_out() {
+        let store = Store::memory().unwrap();
+        let open = Policy { allow_private: true, ..STRICT };
+        let create = |kind: &str, config: Value, policy: Policy| {
+            create_channel(&store, kind, ChannelChange { config: Some(config), ..Default::default() }, policy)
+        };
+        for (kind, config) in [
+            ("webhook", json!({ "url": "http://hooks.example.org/in" })),
+            ("webhook", json!({ "url": "https://127.0.0.1:9000/in" })),
+            ("webhook", json!({ "url": "https://169.254.169.254/latest/meta-data/" })),
+            ("telegram", json!({ "bot_token": "1:a", "api_base": "http://10.0.0.5:8081" })),
+            (
+                "resend",
+                json!({ "api_key": "k", "from": "memex@example.org", "api_base": "https://[fd00::1]" }),
+            ),
+        ] {
+            assert!(create(kind, config.clone(), STRICT).is_err(), "{kind} {config}");
+            create(kind, config, open).unwrap();
+        }
+        // A relay on the machine or its network stays an ordinary setup.
+        create(
+            "smtp",
+            json!({ "host": "127.0.0.1", "port": 25, "from": "memex@example.org", "encryption": "none" }),
+            STRICT,
+        )
+        .unwrap();
+        // An edit is held to the same rule as a creation.
+        let hook = create("webhook", json!({ "url": "https://hooks.example.org/in" }), STRICT).unwrap();
+        let inward =
+            ChannelChange { config: Some(json!({ "url": "https://192.168.1.1/" })), ..Default::default() };
+        assert!(update_channel(&store, &hook.id, inward, STRICT).is_err());
     }
 
     fn email_channel(store: &Store) -> NotifyChannel {
         let config = json!({ "api_key": "re_secret", "from": "Memex <memex@example.org>" });
-        create_channel(store, "resend", ChannelChange { config: Some(config), ..Default::default() }).unwrap()
+        create_channel(store, "resend", ChannelChange { config: Some(config), ..Default::default() }, STRICT)
+            .unwrap()
     }
 
     #[test]
@@ -378,7 +510,7 @@ mod tests {
         assert_eq!(set_registration(&store, "open").unwrap_err().code, "error-registration-no-email");
         // A webhook reaches a team, not a person's mailbox.
         let hook = json!({ "url": "https://example.org/hook" });
-        create_channel(&store, "webhook", ChannelChange { config: Some(hook), ..Default::default() })
+        create_channel(&store, "webhook", ChannelChange { config: Some(hook), ..Default::default() }, STRICT)
             .unwrap();
         assert!(set_registration(&store, "open").is_err());
         assert_eq!(store.get_setting("allow_member_brains").unwrap(), None, "a refusal changes nothing");
@@ -394,8 +526,8 @@ mod tests {
         assert_eq!(store.get_setting("allow_member_brains").unwrap().as_deref(), Some("false"));
 
         // The channel goes away: the setting stays, sign-ups stop.
-        update_channel(&store, &channel.id, ChannelChange { enabled: Some(false), ..Default::default() })
-            .unwrap();
+        let off = ChannelChange { enabled: Some(false), ..Default::default() };
+        update_channel(&store, &channel.id, off, STRICT).unwrap();
         let now = hosting(&store).unwrap();
         assert_eq!((now.registration.as_str(), now.accepts_sign_ups()), ("open", false));
         set_registration(&store, "closed").unwrap();

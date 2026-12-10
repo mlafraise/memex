@@ -1,0 +1,36 @@
+# Weekly updates of the actions the workflows are pinned to and of the
+# three Cargo lockfiles. Actions are pinned by commit, with the version in
+# a comment that Dependabot keeps in step.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /crates/memex-ui
+    schedule:
+      interval: weekly
+    groups:
+      cargo-ui:
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /apps/desktop/src-tauri
+    schedule:
+      interval: weekly
+    groups:
+      cargo-desktop:
+        update-types: [minor, patch]

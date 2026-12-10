@@ -1,5 +1,5 @@
 use crate::{require_first_party, Event, Service};
-use memex_core::{new_id, now, Error, Grant, Level, NotePath, Principal, Result, User};
+use memex_core::{new_id, now, Brain, Error, Grant, Level, NotePath, Principal, Result, User};
 use memex_store::PendingShare;
 use serde::Serialize;
 
@@ -15,7 +15,8 @@ pub enum Shared {
     Granted(User),
     /// No confirmed account yet: the share waits for one.
     Pending { email: String },
-    /// The address is the caller's own.
+    /// Nothing to do: the address is the caller's own, or that of someone
+    /// who already owns the folder.
     Nothing,
 }
 
@@ -29,15 +30,72 @@ pub struct GrantInfo {
     pub level: Level,
 }
 
+/// The folders someone owns in a brain, to answer what they manage.
+///
+/// Owning a folder is owning what is below it, for good: a `none`, or any
+/// lower level, put on the owner somewhere deeper changes what they are
+/// shown there, never who decides. Otherwise the person a sub-folder was
+/// delegated to could lock the owner of the brain out of it, with no way
+/// back short of deleting the brain.
+struct Owned {
+    /// Folders on which the person holds an owner grant.
+    folders: Vec<String>,
+    /// The administrator role makes them owner of everything here.
+    all: bool,
+}
+
+impl Owned {
+    /// True when the person decides who may see `path`.
+    fn manages(&self, path: &str) -> bool {
+        self.all || self.folders.iter().any(|owned| memex_core::path::is_prefix(owned, path))
+    }
+
+    /// True when an owner grant of the person covers `path` from above.
+    fn owns_above(&self, path: &str) -> bool {
+        self.folders.iter().any(|owned| owned != path && memex_core::path::is_prefix(owned, path))
+    }
+}
+
 impl Service {
+    /// The folders of `brain` that `user_id` owns by a grant.
+    fn owned_folders(&self, brain: &Brain, user_id: &str) -> Result<Vec<String>> {
+        let mut folders = Vec::new();
+        for (path, level) in self.store.user_grants(&brain.id, user_id)? {
+            if level == Level::Owner {
+                folders.push(self.plain_path(&brain.id, path)?);
+            }
+        }
+        Ok(folders)
+    }
+
+    /// What the caller, a person using the app directly, manages in `brain`.
+    fn owned_by(&self, p: &Principal, brain: &Brain) -> Result<Owned> {
+        let all = !self.is_encrypted(brain) && self.admin_reads(p, &brain.id);
+        Ok(Owned { folders: self.owned_folders(brain, &p.user_id)?, all })
+    }
+
+    /// Refuses a change that would leave `brain` without anyone owning its
+    /// root: `user_id` is about to lose that grant, or to hold a lower one.
+    fn keep_a_root_owner(&self, brain: &Brain, user_id: &str) -> Result<()> {
+        let owners = self.store.root_owner_ids(&brain.id)?;
+        if owners.iter().any(|id| id == user_id) && owners.len() == 1 {
+            return Err(Error::conflict(
+                "error-last-owner",
+                "a brain keeps at least one owner: make someone else owner first",
+            ));
+        }
+        Ok(())
+    }
+
     /// Grants on the folders the caller owns.
     pub fn list_grants(&self, p: &Principal, brain_id: &str) -> Result<Vec<GrantInfo>> {
         require_first_party(p)?;
-        let (brain, access) = self.open_brain(p, brain_id)?;
+        let (brain, _) = self.open_brain(p, brain_id)?;
+        let owned = self.owned_by(p, &brain)?;
         let mut out = Vec::new();
         for g in self.store.list_grants(&brain.id)? {
             let path = self.plain_path(&brain.id, g.path)?;
-            if access.level(&path) < Level::Owner {
+            if !owned.manages(&path) {
                 continue;
             }
             if let Some(u) = self.store.get_user(&g.user_id)? {
@@ -64,9 +122,9 @@ impl Service {
         level: Level,
     ) -> Result<()> {
         require_first_party(p)?;
-        let (brain, access) = self.open_brain(p, brain_id)?;
+        let (brain, _) = self.open_brain(p, brain_id)?;
         let path = NotePath::parse(path)?;
-        if access.level(path.as_str()) < Level::Owner {
+        if !self.owned_by(p, &brain)?.manages(path.as_str()) {
             return Err(Error::forbidden());
         }
         let user = self.store.get_user(user_id)?.ok_or_else(|| Error::not_found("user"))?;
@@ -78,6 +136,19 @@ impl Service {
             && self.store.user_grants(&brain.id, &user.id)?.is_empty()
         {
             return Err(Error::not_found("user"));
+        }
+        if level < Level::Owner {
+            // An owner of a folder above keeps what is below it.
+            let theirs = Owned { folders: self.owned_folders(&brain, &user.id)?, all: false };
+            if theirs.owns_above(path.as_str()) {
+                return Err(Error::conflict(
+                    "error-grant-owner-above",
+                    "this person owns a folder above this one: an owner cannot be restricted below what they own",
+                ));
+            }
+            if path.is_root() {
+                self.keep_a_root_owner(&brain, &user.id)?;
+            }
         }
         self.store.set_grant(&Grant {
             brain_id: brain.id.clone(),
@@ -99,10 +170,13 @@ impl Service {
     /// Removes an explicit grant; the user falls back to what is inherited.
     pub fn remove_grant(&self, p: &Principal, brain_id: &str, path: &str, user_id: &str) -> Result<()> {
         require_first_party(p)?;
-        let (brain, access) = self.open_brain(p, brain_id)?;
+        let (brain, _) = self.open_brain(p, brain_id)?;
         let path = NotePath::parse(path)?;
-        if access.level(path.as_str()) < Level::Owner {
+        if !self.owned_by(p, &brain)?.manages(path.as_str()) {
             return Err(Error::forbidden());
+        }
+        if path.is_root() {
+            self.keep_a_root_owner(&brain, user_id)?;
         }
         self.store.remove_grant(&brain.id, &self.stored_path(&brain.id, path.as_str())?, user_id)?;
         self.settle_member(p, &brain, user_id)?;
@@ -125,9 +199,9 @@ impl Service {
         level: Level,
     ) -> Result<Shared> {
         require_first_party(p)?;
-        let (brain, access) = self.open_brain(p, brain_id)?;
+        let (brain, _) = self.open_brain(p, brain_id)?;
         let path = NotePath::parse(path)?;
-        if access.level(path.as_str()) < Level::Owner {
+        if !self.owned_by(p, &brain)?.manages(path.as_str()) {
             return Err(Error::forbidden());
         }
         if !matches!(level, Level::Read | Level::Editor) {
@@ -140,6 +214,12 @@ impl Service {
         if !plausible {
             return Err(Error::invalid("error-invalid", "invalid e-mail address"));
         }
+        // Only an account whose address is confirmed is the person the
+        // owner means. Where anyone can sign up, "confirmed" is never a
+        // claim: a link sent to the address was opened, whether the
+        // account comes from a sign-up, an invitation or a change of
+        // address. An account that still waits for its link gets nothing:
+        // the share waits with it, for whoever reads that mailbox.
         let account = match self.store.get_user_by_email(&email)? {
             Some((user, _)) if !user.disabled && self.store.is_verified(&user.id)? => Some(user),
             _ => None,
@@ -147,6 +227,13 @@ impl Service {
         match account {
             Some(user) if user.id == p.user_id => Ok(Shared::Nothing),
             Some(user) => {
+                // Sharing never lowers what an owner holds (see
+                // `set_grant`). Answered like any other share, so that the
+                // answer says nothing about the address.
+                let theirs = Owned { folders: self.owned_folders(&brain, &user.id)?, all: false };
+                if theirs.manages(path.as_str()) {
+                    return Ok(Shared::Nothing);
+                }
                 self.store.set_grant(&Grant {
                     brain_id: brain.id.clone(),
                     path: self.stored_path(&brain.id, path.as_str())?,
@@ -190,12 +277,13 @@ impl Service {
     /// Shares still waiting on the folders the caller owns.
     pub fn list_pending_shares(&self, p: &Principal, brain_id: &str) -> Result<Vec<PendingShare>> {
         require_first_party(p)?;
-        let (brain, access) = self.open_brain(p, brain_id)?;
+        let (brain, _) = self.open_brain(p, brain_id)?;
+        let owned = self.owned_by(p, &brain)?;
         let mut shares = self.store.list_pending_shares(&brain.id)?;
         for share in &mut shares {
             share.path = self.plain_path(&brain.id, std::mem::take(&mut share.path))?;
         }
-        shares.retain(|share| access.level(&share.path) >= Level::Owner);
+        shares.retain(|share| owned.manages(&share.path));
         Ok(shares)
     }
 

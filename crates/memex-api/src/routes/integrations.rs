@@ -403,7 +403,7 @@ async fn create_login_link(
             }
             .ok_or_else(|| Error::not_found("user"))?;
             let origin = svc.store.user_origin(&target.id)?;
-            may_sign_in(svc.registration_open(), &caller, &target, origin.as_deref())?;
+            may_sign_in(svc.account_is_private(&target.id)?, &caller, &target, origin.as_deref())?;
             // Nobody signs in to an account that is disabled, or whose
             // address was never confirmed.
             if target.disabled || !svc.store.is_verified(&target.id)? {

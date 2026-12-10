@@ -90,8 +90,11 @@ impl Service {
             }
         }
         for path in known.into_keys() {
+            // The scan leaves out names that are not valid paths, so a row
+            // with such a path says nothing about the disk: it is kept.
+            let Some(path) = self.usable_path(&brain, &path) else { continue };
             report.removed += 1;
-            ops.push(FileOp::Delete { path: NotePath::parse(&path)? });
+            ops.push(FileOp::Delete { path });
         }
         // Commit in batches to keep memory and commit size reasonable.
         let lock = self.write_lock(&brain.id);
@@ -194,7 +197,7 @@ impl Service {
             if !is_text_path(&f.path) {
                 continue;
             }
-            let path = NotePath::parse(&f.path)?;
+            let Some(path) = self.usable_path(brain, &f.path) else { continue };
             let bytes = match vault.read(&path) {
                 Ok(bytes) => bytes,
                 // An index missing what does not decrypt would look whole.

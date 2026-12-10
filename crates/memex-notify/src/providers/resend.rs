@@ -1,6 +1,7 @@
 //! E-mail through the [Resend](https://resend.com) HTTP API.
 
 use crate::config::Fields;
+use crate::outgoing::Policy;
 use crate::{http, validate_address, AddressKind, Channel, FieldSpec, Message, NotifyError, ProviderSpec};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -20,22 +21,23 @@ pub const SPEC: ProviderSpec = ProviderSpec {
 };
 
 struct Resend {
-    client: reqwest::Client,
-    endpoint: String,
+    endpoint: url::Url,
+    policy: Policy,
     api_key: String,
     from: String,
 }
 
 /// Builds the channel from its JSON configuration.
-pub fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+pub fn build(config: &Value, policy: Policy) -> Result<Box<dyn Channel>, NotifyError> {
     let fields = Fields::new(&SPEC, config)?;
     let from = fields.require("from")?;
     from.parse::<lettre::message::Mailbox>().map_err(|_| {
         NotifyError::Config("`from` must be an e-mail address, e.g. Memex <memex@example.org>".into())
     })?;
+    let base = fields.base_url("api_base", DEFAULT_API_BASE, policy)?;
     Ok(Box::new(Resend {
-        client: http::client()?,
-        endpoint: format!("{}/emails", fields.base_url("api_base", DEFAULT_API_BASE)?),
+        endpoint: http::destination("api_base", &format!("{base}/emails"), policy)?,
+        policy,
         api_key: fields.require("api_key")?,
         from,
     }))
@@ -58,14 +60,22 @@ impl Channel for Resend {
         if let Some(html) = &message.html {
             body["html"] = json!(html);
         }
-        http::execute(self.client.post(&self.endpoint).bearer_auth(&self.api_key).json(&body)).await
+        http::post(&self.endpoint, self.policy, |request| request.bearer_auth(&self.api_key).json(&body))
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::OPEN;
     use crate::test_support::{sample_message, MockServer};
+
+    /// Tests talk to a server on this machine, as an operator who allowed
+    /// private destinations would.
+    fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+        super::build(config, OPEN)
+    }
 
     fn config(server: &MockServer) -> Value {
         json!({ "api_key": "re_test_key", "from": "Memex <memex@example.org>", "api_base": server.url })

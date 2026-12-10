@@ -310,34 +310,208 @@ fn server_side_moves_and_binary_files() {
     assert_eq!(std::fs::read(e.local("a", &r.conflicts[0].1)).unwrap(), vec![1, 2, 3]);
 }
 
+/// A server that announces whatever names it is given, and serves `x` for
+/// each of them.
+struct Evil(Vec<&'static str>);
+
+impl Transport for Evil {
+    fn snapshot(&self) -> Result<Snapshot> {
+        Ok(Snapshot {
+            protocol: 1,
+            seq: 1,
+            scope: "s".into(),
+            roots: vec![],
+            files: self
+                .0
+                .iter()
+                .map(|path| FileEntry::new(path, &memex_core::content_hash(b"x"), 1))
+                .collect(),
+            access: vec![],
+        })
+    }
+    fn changes(&self, _: i64) -> Result<ChangesPage> {
+        Ok(ChangesPage { scope: "s".into(), changes: vec![], cursor: 1, more: false })
+    }
+    fn blob(&self, _: &str, _: &str) -> Result<Vec<u8>> {
+        Ok(b"x".to_vec())
+    }
+    fn push(&self, _: &PushRequest) -> Result<PushResponse> {
+        Ok(PushResponse { results: vec![], seq: 1 })
+    }
+}
+
 #[test]
 fn hostile_server_cannot_write_outside_the_folder() {
-    struct Evil;
-    impl Transport for Evil {
+    // Names that leave the folder on one platform or another (`D:x` and
+    // `C:x` do on Windows), or that Windows reads as a device.
+    let hostile = [
+        "../escaped.md",
+        "a/../../escaped.md",
+        "/escaped.md/..",
+        "D:evil/x.dll",
+        "C:name",
+        "NUL.md",
+        "dir/con",
+        "a\\..\\..\\escaped.md",
+        "what?.md",
+    ];
+    let mut announced = hostile.to_vec();
+    announced.push("fine/note.md");
+    let dir = tempfile::tempdir().unwrap();
+    let c =
+        SyncClient::new(Evil(announced), &dir.path().join("local"), &dir.path().join("state.json")).unwrap();
+    // The pass is not given up: what can be synced is, the rest is named.
+    let report = c.sync_once().unwrap();
+    assert_eq!(report.downloaded, ["fine/note.md"]);
+    let mut refused: Vec<&str> = report.errors.iter().map(|(path, _)| path.as_str()).collect();
+    refused.sort();
+    let mut expected = hostile.to_vec();
+    expected.sort();
+    assert_eq!(refused, expected);
+    assert!(report.errors.iter().all(|(_, code)| code == "error-path-invalid"));
+    // Nothing but the one valid file exists, inside or outside the folder.
+    assert_eq!(files_in(dir.path()), ["local/fine/note.md", "state.json"]);
+    assert!(c.state().files.keys().eq(["fine/note.md"]));
+    // The next pass says the same and writes nothing more.
+    let again = c.sync_once().unwrap();
+    assert!(again.downloaded.is_empty());
+    assert_eq!(files_in(dir.path()), ["local/fine/note.md", "state.json"]);
+}
+
+/// A replica made by a version that allowed more characters holds, and
+/// tracks, a file whose name is refused now. It must not be taken for a
+/// local deletion (which would delete it on the server), nor touched.
+#[cfg(unix)]
+#[test]
+fn a_file_synced_under_a_name_refused_since_is_left_alone_and_reported() {
+    /// Counts what is pushed.
+    struct Watching {
+        inner: Direct,
+        pushed: std::sync::Mutex<Vec<String>>,
+    }
+    impl Transport for Watching {
         fn snapshot(&self) -> Result<Snapshot> {
+            self.inner.snapshot()
+        }
+        fn changes(&self, since: i64) -> Result<ChangesPage> {
+            self.inner.changes(since)
+        }
+        fn blob(&self, path: &str, hash: &str) -> Result<Vec<u8>> {
+            self.inner.blob(path, hash)
+        }
+        fn push(&self, req: &PushRequest) -> Result<PushResponse> {
+            self.pushed.lock().unwrap().extend(req.ops.iter().map(|op| op.path().to_string()));
+            self.inner.push(req)
+        }
+    }
+    let e = env();
+    e.server_put("ok.md", "fine");
+    let transport = Watching {
+        inner: Direct { svc: e.svc.clone(), who: e.admin.clone(), brain: e.brain.clone() },
+        pushed: Default::default(),
+    };
+    let a = SyncClient::new(transport, &e.dir.path().join("a"), &e.dir.path().join("a.state.json")).unwrap();
+    a.sync_once().unwrap();
+
+    // As the older version left things: the file on disk, and tracked.
+    for name in ["Meeting: plan.md", "old/what?.md"] {
+        e.write_local("a", name, "kept");
+    }
+    let state_path = e.dir.path().join("a.state.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    for name in ["Meeting: plan.md", "old/what?.md"] {
+        state["files"][name] = memex_core::content_hash(b"kept").into();
+    }
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let report = a.sync_once().unwrap();
+    assert!(a.transport().pushed.lock().unwrap().is_empty(), "nothing is pushed for such a file");
+    assert!(report.deleted_remotely.is_empty() && report.deleted_locally.is_empty(), "{report:?}");
+    assert_eq!(
+        report.errors,
+        [
+            ("Meeting: plan.md".to_string(), "error-path-invalid".to_string()),
+            ("old/what?.md".to_string(), "error-path-invalid".to_string()),
+        ]
+    );
+    assert_eq!(report.pending, 0);
+    assert_eq!(a.local_status().unwrap().pending, 0);
+    for name in ["Meeting: plan.md", "old/what?.md"] {
+        assert_eq!(e.read_local("a", name).as_deref(), Some("kept"));
+    }
+    assert!(a.state().files.keys().eq(["ok.md"]));
+    // Renamed, it syncs like any file.
+    std::fs::rename(e.local("a", "Meeting: plan.md"), e.local("a", "Meeting - plan.md")).unwrap();
+    let report = a.sync_once().unwrap();
+    assert_eq!(report.uploaded, ["Meeting - plan.md"]);
+    assert_eq!(e.server_get("Meeting - plan.md").as_deref(), Some("kept"));
+}
+
+/// A download goes to the disk piece by piece, and stops at the size of the
+/// largest file a brain accepts.
+#[test]
+fn downloads_are_streamed_and_bounded() {
+    use crate::client::BlobSink;
+    /// Serves `size(path)` bytes in pieces of 64 KiB; never as one buffer.
+    struct Streaming;
+    fn size(path: &str) -> usize {
+        match path {
+            "gone/endless.bin" => usize::MAX,
+            _ => 300_000,
+        }
+    }
+    impl Transport for Streaming {
+        fn snapshot(&self) -> Result<Snapshot> {
+            let hash = memex_core::content_hash(&vec![7u8; 300_000]);
             Ok(Snapshot {
                 protocol: 1,
                 seq: 1,
                 scope: "s".into(),
                 roots: vec![],
-                files: vec![FileEntry::new("../escaped.md", "h", 1)],
+                files: ["a/first.bin", "gone/endless.bin", "z-last.bin"]
+                    .iter()
+                    .map(|path| FileEntry::new(path, &hash, 300_000))
+                    .collect(),
                 access: vec![],
             })
         }
         fn changes(&self, _: i64) -> Result<ChangesPage> {
             Ok(ChangesPage { scope: "s".into(), changes: vec![], cursor: 1, more: false })
         }
-        fn blob(&self, _: &str, _: &str) -> Result<Vec<u8>> {
-            Ok(b"x".to_vec())
+        fn blob(&self, path: &str, _: &str) -> Result<Vec<u8>> {
+            panic!("{path} was asked for as one buffer")
+        }
+        fn blob_to(&self, path: &str, _: &str, out: &mut dyn BlobSink) -> Result<()> {
+            let mut left = size(path);
+            while left > 0 {
+                let piece = left.min(64 * 1024);
+                out.put(&vec![7u8; piece])?;
+                left -= piece;
+            }
+            Ok(())
         }
         fn push(&self, _: &PushRequest) -> Result<PushResponse> {
             Ok(PushResponse { results: vec![], seq: 1 })
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let c = SyncClient::new(Evil, &dir.path().join("local"), &dir.path().join("state.json")).unwrap();
-    assert!(c.sync_once().is_err());
-    assert!(!dir.path().join("escaped.md").exists());
+    let mut c =
+        SyncClient::new(Streaming, &dir.path().join("local"), &dir.path().join("state.json")).unwrap();
+    c.set_max_download(1024 * 1024);
+    // A folder of the user's, empty: not theirs to lose over a download.
+    std::fs::create_dir_all(dir.path().join("local/mine")).unwrap();
+    let report = c.sync_once().unwrap();
+    // The endless one is cut off, left out and named; the others arrive.
+    assert_eq!(report.downloaded, ["a/first.bin", "z-last.bin"]);
+    assert_eq!(report.errors, [("gone/endless.bin".to_string(), "error-too-large".to_string())]);
+    assert_eq!(files_in(&dir.path().join("local")), ["a/first.bin", "z-last.bin"]);
+    let hash = memex_core::content_hash(&vec![7u8; 300_000]);
+    assert_eq!(report.tree.get("a/first.bin"), Some(&hash));
+    assert_eq!(std::fs::metadata(dir.path().join("local/z-last.bin")).unwrap().len(), 300_000);
+    assert!(!c.state().files.contains_key("gone/endless.bin"));
+    // The folder made for the file that never came is gone with it.
+    assert!(!dir.path().join("local/gone").exists());
+    assert!(dir.path().join("local/mine").is_dir());
 }
 
 // ----- renames ------------------------------------------------------------
@@ -1212,4 +1386,122 @@ fn a_device_follows_a_note_being_typed_in_the_editor() {
     let r = b.sync_once().unwrap();
     assert!(r.conflicts.is_empty(), "{r:?}");
     assert_eq!(e.read_local("b", "n.md").as_deref(), Some(merged));
+}
+
+// ----- what a snapshot and the log give away ------------------------------
+
+/// A snapshot does not name the folders its reader is denied, and a device
+/// settles all the same: what it held there is removed, and an edit the
+/// server never received is refused and kept aside.
+#[test]
+fn a_denied_folder_is_not_named_and_the_device_still_settles() {
+    let e = env();
+    e.server_put("Clients/a.md", "a");
+    e.server_put("Board/clean.md", "clean");
+    e.server_put("Board/dirty.md", "dirty v1");
+    e.server_put("Vault/Public/p.md", "p");
+    let member = user(&e.svc, "member", Role::Member);
+    let web_admin = Principal { via: Via::Web, ..e.admin.clone() };
+    e.svc.set_grant(&web_admin, &e.brain, "", &member.user_id, Level::Editor).unwrap();
+    let m = e.guarded_device("m", &member);
+    m.sync_once().unwrap();
+    assert_eq!(files_in(&e.dir.path().join("m")).len(), 4);
+
+    e.write_local("m", "Board/dirty.md", "dirty v2, never synced");
+    e.svc.set_grant(&web_admin, &e.brain, "Board", &member.user_id, Level::None).unwrap();
+    e.svc.set_grant(&web_admin, &e.brain, "Never/Seen", &member.user_id, Level::None).unwrap();
+    // Denied, with a readable folder inside: that one names its parent.
+    e.svc.set_grant(&web_admin, &e.brain, "Vault", &member.user_id, Level::None).unwrap();
+    e.svc.set_grant(&web_admin, &e.brain, "Vault/Public", &member.user_id, Level::Read).unwrap();
+
+    let snap = server::snapshot(&e.svc, &member, &e.brain).unwrap();
+    assert_eq!(
+        snap.access,
+        vec![
+            AccessEntry { path: String::new(), level: Level::Editor },
+            AccessEntry { path: "Vault".into(), level: Level::None },
+            AccessEntry { path: "Vault/Public".into(), level: Level::Read },
+        ]
+    );
+    let told = serde_json::to_string(&snap).unwrap();
+    assert!(!told.contains("Board") && !told.contains("Never"), "{told}");
+    // The server decides on its own: nothing there is served.
+    let hash = memex_core::content_hash(b"clean");
+    assert!(server::blob(&e.svc, &member, &e.brain, "Board/clean.md", &hash).is_err());
+
+    let r = m.sync_once().unwrap();
+    assert!(r.full);
+    assert_eq!(r.deleted_locally, vec!["Board/clean.md"]);
+    assert_eq!(r.rejected.len(), 1, "{r:?}");
+    assert_eq!(r.rejected[0].path, "Board/dirty.md");
+    assert_eq!(files_in(&e.dir.path().join("m")), vec!["Clients/a.md", "Vault/Public/p.md"]);
+    let kept = files_in(&e.dir.path().join(".memex-orphaned/m"));
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].starts_with("Board/dirty (rejected "), "{kept:?}");
+    let kept = e.dir.path().join(".memex-orphaned/m").join(&kept[0]);
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "dirty v2, never synced");
+    // The server never saw the edit, and nothing keeps being retried.
+    assert_eq!(e.server_get("Board/dirty.md").as_deref(), Some("dirty v1"));
+    assert!(m.sync_once().unwrap().is_noop());
+}
+
+/// Below the owner level the log leaves out the earlier lives of a path.
+/// A device that follows it, and one that starts late, both end with the
+/// files that exist.
+#[test]
+fn devices_converge_on_a_log_without_earlier_lives() {
+    let e = env();
+    let member = user(&e.svc, "member", Role::Member);
+    let web_admin = Principal { via: Via::Web, ..e.admin.clone() };
+    e.svc.set_grant(&web_admin, &e.brain, "", &member.user_id, Level::Editor).unwrap();
+    let web = Principal { via: Via::Web, ..e.admin.clone() };
+    let follower = e.device("follower", &member);
+
+    e.server_put("moved.md", "moved v1");
+    e.server_put("gone.md", "gone");
+    e.server_put("reborn.md", "first life");
+    e.server_put("kept.md", "kept v1");
+    follower.sync_once().unwrap();
+    e.svc.rename(&web, &e.brain, "moved.md", "Dir/moved.md").unwrap();
+    e.svc.delete(&web, &e.brain, "gone.md", None).unwrap();
+    e.svc.delete(&web, &e.brain, "reborn.md", None).unwrap();
+    follower.sync_once().unwrap();
+    e.server_put("reborn.md", "second life");
+    e.server_put("kept.md", "kept v2");
+    e.server_put("moved.md", "another file at the old path");
+    follower.sync_once().unwrap();
+
+    let expected = vec!["Dir/moved.md", "kept.md", "moved.md", "reborn.md"];
+    assert_eq!(files_in(&e.dir.path().join("follower")), expected);
+    assert_eq!(e.read_local("follower", "reborn.md").as_deref(), Some("second life"));
+    assert_eq!(e.read_local("follower", "moved.md").as_deref(), Some("another file at the old path"));
+    let late = e.device("late", &member);
+    late.sync_once().unwrap();
+    assert_eq!(files_in(&e.dir.path().join("late")), expected);
+    assert!(follower.sync_once().unwrap().is_noop() && late.sync_once().unwrap().is_noop());
+
+    // Read from the start, the log gives the same files as a snapshot,
+    // and none of the versions of the earlier lives.
+    let page = server::changes(&e.svc, &member, &e.brain, 0, 1000).unwrap();
+    assert!(!page.more);
+    let mut replayed = std::collections::BTreeMap::new();
+    for change in &page.changes {
+        match (&change.op, &change.hash) {
+            (Op::Put, Some(hash)) => replayed.insert(change.path.clone(), hash.clone()),
+            _ => replayed.remove(&change.path),
+        };
+    }
+    let snap = server::snapshot(&e.svc, &member, &e.brain).unwrap();
+    let listed: std::collections::BTreeMap<String, String> =
+        snap.files.iter().map(|f| (f.path.clone(), f.hash.clone())).collect();
+    assert_eq!(replayed, listed);
+    for old in ["first life", "gone"] {
+        let hash = memex_core::content_hash(old.as_bytes());
+        assert!(page.changes.iter().all(|c| c.hash.as_deref() != Some(hash.as_str())), "{old}");
+    }
+    assert!(server::blob(&e.svc, &member, &e.brain, "reborn.md", &memex_core::content_hash(b"first life"))
+        .is_err());
+    // An owner's log is whole.
+    let all = server::changes(&e.svc, &e.admin, &e.brain, 0, 1000).unwrap();
+    assert!(all.changes.len() > page.changes.len());
 }

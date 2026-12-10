@@ -573,7 +573,8 @@ pub fn build(answers: &Answers, det: &Detected) -> Result<Plan, PlanError> {
         steps.push(Step::CreateUser);
         manifest.created_user = true;
     }
-    steps.push(Step::Mkdir { path: data_dir.clone(), mode: 0o750, owner: owner.clone() });
+    // The data belongs to the account running Memex, and to no group.
+    steps.push(Step::Mkdir { path: data_dir.clone(), mode: 0o700, owner: owner.clone() });
     if root || wait_cloudflared {
         steps.push(Step::Mkdir { path: data_dir.join("bin"), mode: 0o755, owner: owner.clone() });
     }

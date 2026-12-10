@@ -17,6 +17,11 @@ pub enum Event {
     EmailVerification,
     /// Someone signed up with an address that already has an account.
     AccountExists,
+    /// A change of the account's address was asked for (sent to the
+    /// address the account still has).
+    EmailChangeRequested,
+    /// The address of the account changed (sent to the address it had).
+    EmailChanged,
     /// A folder was shared with an address that has no account yet.
     ShareInvitation,
     /// The recipient was granted access to a brain, a folder or a note.
@@ -60,6 +65,8 @@ impl Event {
             Event::PasswordReset => "password_reset",
             Event::EmailVerification => "email_verification",
             Event::AccountExists => "account_exists",
+            Event::EmailChangeRequested => "email_change_requested",
+            Event::EmailChanged => "email_changed",
             Event::ShareInvitation => "share_invitation",
             Event::AccessGranted => "access_granted",
             Event::AiConnected => "ai_connected",
@@ -80,6 +87,8 @@ impl Event {
             Event::PasswordReset,
             Event::EmailVerification,
             Event::AccountExists,
+            Event::EmailChangeRequested,
+            Event::EmailChanged,
             Event::ShareInvitation,
             Event::AccessGranted,
             Event::AiConnected,
@@ -89,13 +98,27 @@ impl Event {
     }
 
     /// Whether users can choose channels for this event in their
-    /// preferences. Not the test message, and not the messages written to a
-    /// bare address that has no confirmed account behind it yet.
+    /// preferences. Not the test message, not the messages written to a
+    /// bare address that has no confirmed account behind it yet, and not
+    /// the warnings about the address of the account, which must reach it
+    /// whatever the preferences say.
     pub fn user_configurable(&self) -> bool {
         !matches!(
             self,
-            Event::Test | Event::EmailVerification | Event::AccountExists | Event::ShareInvitation
+            Event::Test
+                | Event::EmailVerification
+                | Event::AccountExists
+                | Event::EmailChangeRequested
+                | Event::EmailChanged
+                | Event::ShareInvitation
         )
+    }
+
+    /// Whether the parameter `name` is text chosen by a member that this
+    /// event shows to someone who is not one: such a value is made inert
+    /// (see [`inert`]) and its template keeps it out of the subject.
+    fn chosen_by_a_member(self, name: &str) -> bool {
+        self == Event::ShareInvitation && matches!(name, "actor" | "brain")
     }
 
     /// Translation key of the event name shown in preferences.
@@ -105,6 +128,8 @@ impl Event {
             Event::PasswordReset => "notify-event-password-reset",
             Event::EmailVerification => "notify-event-email-verification",
             Event::AccountExists => "notify-event-account-exists",
+            Event::EmailChangeRequested => "notify-event-email-change-requested",
+            Event::EmailChanged => "notify-event-email-changed",
             Event::ShareInvitation => "notify-event-share-invitation",
             Event::AccessGranted => "notify-event-access-granted",
             Event::AiConnected => "notify-event-ai-connected",
@@ -119,6 +144,8 @@ impl Event {
             Event::PasswordReset => "notify-password-reset-subject",
             Event::EmailVerification => "notify-email-verification-subject",
             Event::AccountExists => "notify-account-exists-subject",
+            Event::EmailChangeRequested => "notify-email-change-requested-subject",
+            Event::EmailChanged => "notify-email-changed-subject",
             Event::ShareInvitation => "notify-share-invitation-subject",
             Event::AccessGranted => "notify-access-granted-subject",
             Event::AiConnected => "notify-ai-connected-subject",
@@ -134,6 +161,8 @@ impl Event {
             Event::PasswordReset => Some("notify-password-reset-action"),
             Event::EmailVerification => Some("notify-email-verification-action"),
             Event::AccountExists => Some("notify-account-exists-action"),
+            Event::EmailChangeRequested => Some("notify-email-change-requested-action"),
+            Event::EmailChanged => None,
             Event::ShareInvitation => Some("notify-share-invitation-action"),
             Event::AccessGranted => Some("notify-access-granted-action"),
             Event::AiConnected => Some("notify-ai-connected-action"),
@@ -150,6 +179,10 @@ impl Event {
         const PASSWORD_RESET: &[Paragraph] = &[always("notify-password-reset-body")];
         const EMAIL_VERIFICATION: &[Paragraph] = &[always("notify-email-verification-body")];
         const ACCOUNT_EXISTS: &[Paragraph] = &[always("notify-account-exists-body")];
+        const EMAIL_CHANGE_REQUESTED: &[Paragraph] =
+            &[always("notify-email-change-requested-body"), always("notify-email-change-requested-how")];
+        const EMAIL_CHANGED: &[Paragraph] =
+            &[always("notify-email-changed-body"), always("notify-email-changed-how")];
         const SHARE_INVITATION: &[Paragraph] = &[
             when_or("actor", "notify-share-invitation-body", "notify-share-invitation-body-anon"),
             always("notify-share-invitation-how"),
@@ -168,6 +201,8 @@ impl Event {
             Event::PasswordReset => PASSWORD_RESET,
             Event::EmailVerification => EMAIL_VERIFICATION,
             Event::AccountExists => ACCOUNT_EXISTS,
+            Event::EmailChangeRequested => EMAIL_CHANGE_REQUESTED,
+            Event::EmailChanged => EMAIL_CHANGED,
             Event::ShareInvitation => SHARE_INVITATION,
             Event::AccessGranted => ACCESS_GRANTED,
             Event::AiConnected => AI_CONNECTED,
@@ -192,6 +227,7 @@ const PARAMS: &[&str] = &[
     "client",
     "version",
     "current",
+    "address",
 ];
 
 /// Name used when the caller does not say which instance is speaking.
@@ -206,10 +242,19 @@ const MARK_CLOSE: char = '\u{E001}';
 struct Params(HashMap<&'static str, String>);
 
 impl Params {
-    fn new(raw: &HashMap<String, String>) -> Self {
+    fn new(event: Event, raw: &HashMap<String, String>) -> Self {
         let mut values: HashMap<&'static str, String> = PARAMS
             .iter()
             .filter_map(|name| raw.get(*name).map(|value| (*name, clean(value))))
+            .map(
+                |(name, value)| {
+                    if event.chosen_by_a_member(name) {
+                        (name, inert(&value))
+                    } else {
+                        (name, value)
+                    }
+                },
+            )
             .filter(|(_, value)| !value.is_empty())
             .collect();
         values.entry("instance").or_insert_with(|| PRODUCT.to_string());
@@ -266,6 +311,48 @@ fn clean(value: &str) -> String {
     flat.trim().to_string()
 }
 
+/// Longest name shown to someone who has no account.
+const INERT_MAX: usize = 80;
+
+/// Makes a name picked by a member safe to show to a stranger: what is
+/// left is a short label that no mail client turns into a link and that
+/// cannot pass for a sentence of the instance.
+///
+/// - the dots of anything shaped like a host name become `[.]`, and the
+///   `:` of a scheme is parted from its slashes;
+/// - quotation marks go, so the value cannot close the quotes the
+///   template puts around it;
+/// - invisible and text-direction characters go;
+/// - the result is cut at [`INERT_MAX`] characters.
+fn inert(value: &str) -> String {
+    let invisible = |c: char| {
+        matches!(c, '\u{AD}' | '\u{61C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    };
+    let quote = |c: char| matches!(c, '"' | '“' | '”' | '„' | '«' | '»');
+    let chars: Vec<char> = value.chars().filter(|c| !invisible(*c) && !quote(*c)).collect();
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in chars.iter().copied().enumerate() {
+        let before = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+        let after = chars.get(i + 1).copied();
+        match c {
+            // The full stops a browser accepts between the labels of a host.
+            '.' | '。' | '．' | '｡'
+                if before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric) =>
+            {
+                out.push_str("[.]")
+            }
+            ':' if after == Some('/') => out.push_str(": "),
+            _ => out.push(c),
+        }
+    }
+    let out = out.trim();
+    match out.char_indices().nth(INERT_MAX) {
+        Some((end, _)) => format!("{}…", out[..end].trim_end()),
+        None => out.to_string(),
+    }
+}
+
 /// Renders the translated message for `event`.
 ///
 /// `lang` is `"en"` or `"fr"`; anything else falls back to English. `params`
@@ -277,6 +364,8 @@ fn clean(value: &str) -> String {
 /// | all | `instance` (defaults to "Memex"), `recipient`, `url` |
 /// | `Invitation` | `inviter`, `role` |
 /// | `PasswordReset` | — |
+/// | `EmailChangeRequested`, `EmailChanged` | `address` (the new one) |
+/// | `ShareInvitation` | `actor`, `brain` (shown quoted and made inert, never in the subject) |
 /// | `AccessGranted` | `actor`, `brain`, `path`, `level` |
 /// | `AiConnected` | `client` |
 /// | `UpdateAvailable` | `version`, `current` |
@@ -285,7 +374,7 @@ fn clean(value: &str) -> String {
 /// `url` becomes [`Message::action_url`] and is appended to the plain text.
 /// Values are inserted verbatim: translate `role` and `level` beforehand.
 pub fn render(event: Event, lang: &str, params: &HashMap<String, String>) -> Message {
-    let params = Params::new(params);
+    let params = Params::new(event, params);
     let tr = |key: &str| params.translate(lang, key);
 
     let subject = tr(event.subject_key());
@@ -461,10 +550,24 @@ mod tests {
             assert_eq!(serde_json::to_value(event).unwrap(), serde_json::json!(event.as_str()));
         }
         assert_eq!(Event::parse("nope"), None);
-        assert_eq!(Event::all().len(), 9);
+        assert_eq!(Event::all().len(), 11);
         assert!(!Event::Test.user_configurable());
         assert!(!Event::EmailVerification.user_configurable());
+        // Warnings about the address of the account cannot be turned off.
+        assert!(!Event::EmailChangeRequested.user_configurable());
+        assert!(!Event::EmailChanged.user_configurable());
         assert_eq!(Event::all().iter().filter(|e| e.user_configurable()).count(), 5);
+    }
+
+    #[test]
+    fn a_change_of_address_names_the_new_one() {
+        for lang in ["en", "fr"] {
+            let p = params(&[("recipient", "Zoe"), ("address", "new@example.org")]);
+            for event in [Event::EmailChangeRequested, Event::EmailChanged] {
+                let message = render(event, lang, &p);
+                assert!(message.text.contains("new@example.org"), "{lang}: {}", message.text);
+            }
+        }
     }
 
     #[test]
@@ -604,5 +707,80 @@ mod tests {
         assert_eq!(already.plain(), "Subject\n\nBody: https://example.org/x");
         let bare = Message { subject: "Only".into(), ..Message::default() };
         assert_eq!(bare.plain(), "Only");
+    }
+
+    #[test]
+    fn a_share_invitation_carries_no_text_of_the_member_in_its_subject() {
+        let p = params(&[
+            ("instance", "brain.example.org"),
+            ("actor", "Billing team"),
+            ("brain", "Unpaid invoice, see https://pay.collect.example/now"),
+            ("url", "https://brain.example.org/signup"),
+        ]);
+        for lang in ["en", "fr"] {
+            let message = render(Event::ShareInvitation, lang, &p);
+            for chosen in ["Billing", "invoice", "collect", "pay"] {
+                assert!(!message.subject.contains(chosen), "{lang}: {}", message.subject);
+            }
+            assert!(message.subject.contains("brain.example.org"), "{lang}: {}", message.subject);
+            let html = message.html.unwrap();
+            assert!(!html[..html.find("</h1>").unwrap()].contains("collect"), "{lang}");
+        }
+    }
+
+    #[test]
+    fn names_shown_to_a_stranger_are_quoted_and_cannot_become_links() {
+        let p = params(&[
+            ("actor", "Support\u{202E} www.collect.example"),
+            ("brain", "Your account is closed” Open http://collect.example/login?u=a@b.example “"),
+            ("url", "https://brain.example.org/signup"),
+        ]);
+        for (lang, open, close) in [("en", '“', '”'), ("fr", '«', '»')] {
+            let message = render(Event::ShareInvitation, lang, &p);
+            let html = message.html.clone().unwrap();
+            for body in [&message.text, &html] {
+                // Nothing a mail client links: no scheme, no host name.
+                for linkable in ["http://", "www.collect", "collect.example", "b.example"] {
+                    assert!(!body.contains(linkable), "{lang}: {linkable} in {body}");
+                }
+                assert!(!body.contains('\u{202E}'), "{lang}");
+                assert!(body.contains("collect[.]example"), "{lang}: {body}");
+            }
+            // Each value sits between the quotes of the template and
+            // brings none of its own to close them early.
+            let quoted: Vec<&str> = message
+                .text
+                .split(open)
+                .skip(1)
+                .map(|rest| rest.split(close).next().unwrap().trim())
+                .collect();
+            assert_eq!(quoted.len(), 2, "{lang}: {}", message.text);
+            assert!(quoted[0].starts_with("Support"), "{lang}: {quoted:?}");
+            assert!(quoted[1].starts_with("Your account is closed Open http: //"), "{lang}: {quoted:?}");
+            assert_eq!(message.text.matches(open).count(), 2, "{lang}");
+            assert_eq!(message.text.matches(close).count(), 2, "{lang}");
+            // The only link is the one of the instance.
+            assert_eq!(html.matches("href=").count(), 2, "{lang}");
+            assert_eq!(html.matches("href=\"https://brain.example.org/signup\"").count(), 2, "{lang}");
+        }
+        // Members of the instance keep reading names as they are.
+        let known =
+            render(Event::AccessGranted, "en", &params(&[("brain", "notes.example"), ("actor", "A")]));
+        assert!(known.subject.contains("notes.example"));
+    }
+
+    #[test]
+    fn inert_names() {
+        assert_eq!(inert("Research"), "Research");
+        assert_eq!(inert("Recipes & co. (2024)"), "Recipes & co. (2024)");
+        assert_eq!(inert("evil.example/x"), "evil[.]example/x");
+        assert_eq!(inert("https://evil.example"), "https: //evil[.]example");
+        assert_eq!(inert("mailto:a@b.example"), "mailto:a@b[.]example");
+        assert_eq!(inert("evil。example．org"), "evil[.]example[.]org");
+        assert_eq!(inert("a\u{200B}.\u{200B}b"), "a[.]b");
+        assert_eq!(inert("«x» “y” \"z\""), "x y z");
+        let long = inert(&"é".repeat(500));
+        assert_eq!(long.chars().count(), INERT_MAX + 1);
+        assert!(long.ends_with('…'));
     }
 }

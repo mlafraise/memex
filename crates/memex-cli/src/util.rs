@@ -28,6 +28,19 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Makes everything this process creates from here on readable by its own
+/// account only (files 0600, folders 0700), whatever umask it was started
+/// with: by hand from a shell, or by a service unit written by an earlier
+/// version. For the commands that write to the data directory, where the
+/// database, the search index and the history are created by libraries
+/// that take their modes from the umask.
+pub fn private_umask() {
+    // SAFETY: umask only sets a per-process value and cannot fail.
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
 /// True when the current user may create files in `dir`.
 pub fn dir_writable(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;

@@ -3,6 +3,9 @@ use memex_core::{Change, FileMeta, Level, Restriction, Role, User, Via};
 
 mod archive;
 mod autosave;
+mod hardening;
+#[cfg(unix)]
+mod private;
 
 struct Env {
     _dir: tempfile::TempDir,

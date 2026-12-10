@@ -17,6 +17,7 @@ mod grants;
 mod graph;
 mod indexes;
 mod maintenance;
+mod private;
 mod quota;
 mod reads;
 pub mod retrieve;
@@ -41,7 +42,7 @@ use memex_core::perm::Access;
 use memex_core::{Brain, Error, Principal, Result};
 use memex_search::SearchIndex;
 use memex_store::{AuditEntry, Store};
-use memex_vault::Vault;
+use memex_vault::{Vault, VaultOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,9 +60,14 @@ pub struct ServiceOptions {
     pub brains_dir: Option<PathBuf>,
 }
 
+/// File name of the database in the data directory.
+pub(crate) const DATABASE: &str = "memex.db";
+
 pub struct Service {
     pub store: Arc<Store>,
     data_dir: PathBuf,
+    /// See [`Service::open`].
+    private: bool,
     brains_dir: std::sync::RwLock<PathBuf>,
     vaults: Mutex<HashMap<String, Arc<Vault>>>,
     indexes: indexes::OpenIndexes,
@@ -87,32 +93,88 @@ pub struct Service {
     reads: reads::ReadLog,
     /// Brains whose search index was seen to hold their notes.
     indexes_checked: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// Stored paths already reported as unusable (see
+    /// [`Service::usable_path`]).
+    bad_paths: Mutex<std::collections::HashSet<(String, String)>>,
+    /// Called with each event at the moment it is emitted, so that a test
+    /// can look at the state its listeners would find.
+    #[cfg(test)]
+    pub(crate) emit_observer: Mutex<Option<EmitObserver>>,
+}
+
+#[cfg(test)]
+pub(crate) type EmitObserver = Box<dyn Fn(&Service, &Event) + Send + Sync>;
+
+/// A brain in the list an administrator gets of the whole instance (see
+/// [`Service::admin_brains`]).
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct AdminBrain {
+    pub id: String,
+    pub name: String,
+    /// The people owning its root; its creator when nobody does.
+    pub owners: Vec<BrainOwner>,
+    /// The administrator role does not open it: it was created while
+    /// anyone could sign up, or by an account created then.
+    pub private: bool,
+}
+
+/// Someone a brain belongs to.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct BrainOwner {
+    pub id: String,
+    pub name: String,
+    pub email: String,
 }
 
 /// Decides whether a brain-relative path is left out of the index.
 pub type IgnoreRule = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl Service {
-    /// Opens the data directory, creating it and the database if needed.
+    /// Opens the data directory of a server, creating it and the database
+    /// if needed.
+    ///
+    /// The directory is kept to the account running Memex (Unix): it and
+    /// the folders made in it have mode 0700, notes and the database mode
+    /// 0600, whatever the umask of the process. A directory that an earlier
+    /// version left readable by others is closed here, once.
     pub fn open(data_dir: &Path) -> Result<Service> {
-        Self::open_with(ServiceOptions { data_dir: data_dir.to_path_buf(), brains_dir: None })
+        Self::open_as(ServiceOptions { data_dir: data_dir.to_path_buf(), brains_dir: None }, true)
     }
 
     /// Like [`Service::open`], with the brain folders possibly kept outside
-    /// the data directory.
+    /// the data directory, for the desktop app. Nothing is closed to other
+    /// accounts here: the brain folders are the user's own, read by other
+    /// programs, and files get the modes the user's umask gives.
     pub fn open_with(options: ServiceOptions) -> Result<Service> {
+        Self::open_as(options, false)
+    }
+
+    fn open_as(options: ServiceOptions, private: bool) -> Result<Service> {
         let data_dir = options.data_dir.as_path();
         let brains_dir = options.brains_dir.unwrap_or_else(|| data_dir.join("brains"));
-        std::fs::create_dir_all(&brains_dir)?;
-        for sub in ["history", "index", "trash"] {
-            std::fs::create_dir_all(data_dir.join(sub))?;
+        let create_dir: fn(&Path) -> std::io::Result<()> =
+            if private { private::create_dir_all } else { |dir| std::fs::create_dir_all(dir) };
+        if private {
+            private::close_data_dir(data_dir);
         }
-        let store = Arc::new(Store::open(&data_dir.join("memex.db"))?);
+        create_dir(&brains_dir)?;
+        for sub in ["history", "index", "trash"] {
+            create_dir(&data_dir.join(sub))?;
+        }
+        let store = Arc::new(Store::open(&data_dir.join(DATABASE))?);
+        if private {
+            // The database is created by its library, with the modes the
+            // umask gives.
+            for suffix in ["", "-wal", "-shm"] {
+                private::close_one(&data_dir.join(format!("{DATABASE}{suffix}")));
+            }
+        }
         let (events, _) = broadcast::channel(1024);
         let semantic = Arc::new(semantic::Semantic::new(store.clone(), data_dir));
         let service = Service {
             store,
             data_dir: data_dir.to_path_buf(),
+            private,
             brains_dir: std::sync::RwLock::new(brains_dir),
             vaults: Mutex::new(HashMap::new()),
             indexes: indexes::OpenIndexes::default(),
@@ -127,6 +189,9 @@ impl Service {
             archived: archive::ArchivedCache::default(),
             reads: reads::ReadLog::default(),
             indexes_checked: std::sync::RwLock::default(),
+            bad_paths: Mutex::default(),
+            #[cfg(test)]
+            emit_observer: Mutex::default(),
         };
         service.finish_conversions();
         Ok(service)
@@ -149,6 +214,10 @@ impl Service {
     }
 
     pub fn emit(&self, event: Event) {
+        #[cfg(test)]
+        if let Some(observer) = self.emit_observer.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            observer(self, &event);
+        }
         // No receiver is not an error.
         let _ = self.events.send(event);
     }
@@ -226,12 +295,20 @@ impl Service {
         if let Some(v) = vaults.get(&brain.id) {
             return Ok(v.clone());
         }
-        let v = Arc::new(match self.store.cipher(&brain.id)? {
-            None => Vault::open(&self.brain_dir(brain), &self.history_dir(brain))?,
-            Some(cipher) => Vault::open_sealed(&self.brain_dir(brain), &self.history_dir(brain), cipher)?,
-        });
+        let v = Arc::new(Vault::open_with(
+            &self.brain_dir(brain),
+            &self.history_dir(brain),
+            self.store.cipher(&brain.id)?,
+            self.vault_options(),
+        )?);
         vaults.insert(brain.id.clone(), v.clone());
         Ok(v)
+    }
+
+    /// How this service opens its vaults: closed to other accounts on a
+    /// server, with the user's own modes in the desktop app.
+    pub(crate) fn vault_options(&self) -> VaultOptions {
+        VaultOptions { private: self.private }
     }
 
     /// The search index of a brain, opened if it is not. Opening prepares
@@ -239,10 +316,14 @@ impl Service {
     /// [`Service::close_idle_indexes`]).
     pub(crate) fn index(&self, brain: &Brain) -> Result<Arc<SearchIndex>> {
         self.indexes.get_or_open(&brain.id, || {
-            Ok(match self.store.cipher(&brain.id)? {
+            let index = match self.store.cipher(&brain.id)? {
                 None => SearchIndex::open(&self.index_dir(brain))?,
                 Some(cipher) => SearchIndex::open_encrypted(&self.index_dir(brain), cipher.index_key())?,
-            })
+            };
+            if self.private {
+                private::close_one(&self.index_dir(brain));
+            }
+            Ok(index)
         })
     }
 
@@ -286,8 +367,76 @@ impl Service {
     /// administrators run the instance without being given what people
     /// keep on it: they hold the rights of their grants, like a member.
     /// The setting is read at each call, so changing it applies at once.
+    ///
+    /// "Every brain" leaves out those created while anyone could sign up:
+    /// see [`Service::admin_reads`], which is what decides for one brain.
     pub fn admin_reads_all(&self, p: &Principal) -> bool {
-        p.is_admin() && !self.admins_scoped.load(Ordering::Relaxed) && !self.registration_open()
+        p.is_admin() && self.admins_read_all()
+    }
+
+    fn admins_read_all(&self) -> bool {
+        !self.admins_scoped.load(Ordering::Relaxed) && !self.registration_open()
+    }
+
+    /// True when being an administrator gives `p` the brain `brain_id`.
+    ///
+    /// On top of [`Service::admin_reads_all`], a brain created while
+    /// registration was open stays out of the role's reach for good:
+    /// closing registration later must not hand an administrator what
+    /// strangers stored when they were promised it would not. The role
+    /// still lets them see that such a brain exists and whose it is
+    /// ([`Service::admin_brains`]), and delete it.
+    pub fn admin_reads(&self, p: &Principal, brain_id: &str) -> bool {
+        self.admin_reads_all(p) && !self.private_from_admins(brain_id)
+    }
+
+    /// See [`memex_store::Store::brain_private_from_admins`]. A brain whose
+    /// flag cannot be read counts as private.
+    pub fn private_from_admins(&self, brain_id: &str) -> bool {
+        self.store.brain_private_from_admins(brain_id).unwrap_or(true)
+    }
+
+    /// Every brain of the instance as an administrator may know it: its
+    /// name and whose it is, nothing of what it holds. This is all the
+    /// role shows of a brain it does not open ([`Service::admin_reads`]),
+    /// and enough to answer for what the instance hosts; such a brain is
+    /// marked `private`. Encrypted brains are listed to their members only.
+    pub fn admin_brains(&self, p: &Principal) -> Result<Vec<AdminBrain>> {
+        require_first_party(p)?;
+        if !p.is_admin() {
+            return Err(Error::forbidden());
+        }
+        let mut out = Vec::new();
+        for brain in self.store.list_brains()? {
+            if self.is_encrypted(&brain) && !self.is_member(p, &brain)?.any() {
+                continue;
+            }
+            let mut owner_ids = self.store.root_owner_ids(&brain.id)?;
+            if owner_ids.is_empty() {
+                owner_ids.push(brain.created_by.clone());
+            }
+            let mut owners = Vec::new();
+            for id in owner_ids {
+                if let Some(user) = self.store.get_user(&id)? {
+                    owners.push(BrainOwner { id: user.id, name: user.name, email: user.email });
+                }
+            }
+            owners.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            out.push(AdminBrain {
+                private: !self.is_encrypted(&brain) && self.private_from_admins(&brain.id),
+                id: brain.id,
+                name: brain.name,
+                owners,
+            });
+        }
+        Ok(out)
+    }
+
+    /// True when the account `user_id` holds something the administrator
+    /// role must not open: handing that account to an administrator (a
+    /// reset link, a login link) would open it all the same.
+    pub fn account_is_private(&self, user_id: &str) -> Result<bool> {
+        Ok(self.registration_open() || self.store.user_has_private_brains(user_id)?)
     }
 
     /// Ids of the users who may see something of a brain: those holding a
@@ -298,7 +447,11 @@ impl Service {
     /// says who is worth asking, not who may read.
     pub fn brain_audience(&self, brain_id: &str) -> Result<Vec<String>> {
         let mut users = self.store.brain_user_ids(brain_id)?;
-        self.add_all_seeing_admins(&mut users)?;
+        if self.admins_read_all() && !self.private_from_admins(brain_id) {
+            users.extend(self.store.admin_user_ids()?);
+        }
+        users.sort();
+        users.dedup();
         Ok(users)
     }
 
@@ -312,15 +465,6 @@ impl Service {
         users.sort();
         users.dedup();
         Ok(users)
-    }
-
-    fn add_all_seeing_admins(&self, users: &mut Vec<String>) -> Result<()> {
-        if !self.admins_scoped.load(Ordering::Relaxed) && !self.registration_open() {
-            users.extend(self.store.admin_user_ids()?);
-        }
-        users.sort();
-        users.dedup();
-        Ok(())
     }
 
     /// The event telling the people who may see `brain_id` that their list
@@ -346,7 +490,7 @@ impl Service {
         if self.is_encrypted(brain) {
             return self.encrypted_access(p, brain);
         }
-        if self.admin_reads_all(p) {
+        if self.admin_reads(p, &brain.id) {
             return Ok(Access::new(p, &brain.id, Vec::new()));
         }
         let grants = self.store.user_grants(&brain.id, &p.user_id)?;

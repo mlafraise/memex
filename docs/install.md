@@ -176,6 +176,7 @@ build on the instance and are explained in [integrations](integrations.md):
 | `frame_ancestors = ["https://app.example"]` | The sites that may show the pages of notes in a frame. `https` origins (or `http://localhost`), no wildcard; an invalid entry stops the server at start with the reason. Changes the session cookie to `SameSite=None; Secure; Partitioned`. |
 | `webhooks = true` | Outgoing webhooks can be created and are delivered. |
 | `webhooks_allow_private = true` | Webhooks may also go over plain `http` and to private addresses. Only where every account is trusted with the network of the server. |
+| `notify_allow_private = true` | [Notification channels](notifications.md#where-a-channel-may-send) (webhook, Telegram, Resend, Twilio) may send over plain `http` and to private addresses. Only where every administrator of the instance is trusted with the network of the server. SMTP relays may be private without it. |
 
 Where a setting is stored decides when a change applies:
 
@@ -285,7 +286,7 @@ binary, to `/usr/local/bin/cloudflared`; skipped if it is already installed).
 
 | Path | What |
 | --- | --- |
-| `/var/lib/memex/` | Data directory (mode 0750, owner `memex`): `memex.db`, `brains/`, `history/` (and `history.lock`, see [backup](backup.md#the-histories-on-disk)), `index/`, `trash/`, `backups/`, and `models/` once [semantic search](semantic-search.md) is enabled. |
+| `/var/lib/memex/` | Data directory (mode 0700, owner `memex`; everything in it is readable by that account only, see below): `memex.db`, `brains/`, `history/` (and `history.lock`, see [backup](backup.md#the-histories-on-disk)), `index/`, `trash/`, `backups/`, and `models/` once [semantic search](semantic-search.md) is enabled. |
 | `/var/lib/memex/bin/memex` | The program. It lives here, in a directory the service can write to, so that Memex can update itself. |
 | `/usr/local/bin/memex` | Symlink to the program. |
 | `/etc/memex/config.toml` | Start-up configuration (mode 0640, `root:memex`). |
@@ -296,6 +297,25 @@ binary, to `/usr/local/bin/cloudflared`; skipped if it is already installed).
 
 A system user and group `memex` are created. Useful commands:
 `systemctl status memex`, `journalctl -u memex -f`, `memex status`.
+
+**Who can read the data.** Only the account that runs the server (`memex`),
+and root. The data directory and every folder in it have mode 0700, the
+notes, the database, the history and the indexes mode 0600; the service
+runs with `UMask=0077`, and `memex serve` sets the same umask itself, so a
+server started by hand under any umask writes the same modes. The group
+`memex` gives access to the configuration file only, not to the data: being
+a member of it is not enough to run the maintenance commands, which is why
+they are run with `sudo` (they hand what they create back to `memex`).
+
+An installation made by an earlier version had a 0750 directory with 0640
+files (0755 and 0644 when the server was started by hand). Nothing is to be
+done: the first start of this version closes the directory and what it
+holds, once, and says so in the log (`closing /var/lib/memex to other
+accounts`). The program in `bin/` keeps its mode. Running `sudo memex
+install` again also rewrites the service with the new umask; until then the
+server's own umask applies. If something else reads the data directory
+through the `memex` group (a backup job of your own, say), run it as
+`memex` or as root instead.
 
 A consequence of the self-update design: the program file is owned by the
 `memex` user. Someone who manages to take over the Memex server process could
@@ -346,7 +366,7 @@ sudo memex install --mode tunnel-named --domain brain.example.com --tunnel-token
 With `--no-systemd` (or on a machine without systemd) no service and no
 `memex` system user are created: the server runs as whoever starts it with
 the printed command (`/usr/local/bin/memex serve --config /etc/memex/config.toml`
-as root), and the data directory (mode 0750) belongs to the user who ran the
+as root), and the data directory (mode 0700) belongs to the user who ran the
 installation. The exception is a machine where a `memex` user already exists
 (from an earlier installation with the service): the data directory and
 everything in it are then given back to `memex`, never left to root, and the

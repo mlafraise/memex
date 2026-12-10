@@ -20,6 +20,10 @@ Base path: `/api/v1`. JSON in, JSON out, unless stated otherwise.
   change.
 - **Brain ids**: every `{brain}` accepts the id or the slug.
 - **Paths**: relative to the brain root, `/`-separated, URL-encoded per segment.
+  A name cannot contain `\ : < > " | ? *` or a control character, end with a dot or a space, or
+  be a name Windows reserves (`CON`, `NUL`, `COM1`…, with or without an extension); the rule is
+  the same on every platform ([security](security.md#files)). Anything else is refused with
+  `400` `error-path-invalid`.
 - **Delegated callers** (OAuth tokens) can only use the `brains` and `sync`
   endpoints, within the folders ticked on the consent screen.
 - Times are UNIX seconds. Levels: `none` < `read` < `editor` < `owner`.
@@ -34,13 +38,13 @@ Base path: `/api/v1`. JSON in, JSON out, unless stated otherwise.
 | POST | `/auth/login` | `{email, password, device_name?}` → `{user}` + cookie, or `{user, token}` when `device_name` is set |
 | POST | `/auth/logout` | → 204 |
 | POST | `/auth/register` | `{email, name, password, locale?, accept_terms?}` → 202. Open registration (see below). |
-| POST | `/auth/verify/{token}` | → `{email}`. Confirms an e-mail address; signs nobody in. |
+| POST | `/auth/verify/{token}` | → `{email}`. Confirms an e-mail address (and, for a sign-up, the name and password typed with that link); signs nobody in. Called by the button of the page the link opens, never by opening the link. |
 | POST | `/auth/verify/resend` | `{email}` → 204 always. Sends the confirmation link again. |
 | GET | `/me` | → `{user, can_create_brain, delegated, pending_email, brains_private, encryption?}`. `brains_private`: sign-ups are open, so the administrator role opens no brain ([hosting](hosting.md)). |
-| PATCH | `/me` | `{name?, email?, locale?, current_password?}` → `{user, pending_email?}`. Changing `email` requires `current_password`. |
+| PATCH | `/me` | `{name?, email?, locale?, current_password?}` → `{user, pending_email?}`. Changing `email` requires `current_password`; the address the account has is told by e-mail. |
 | DELETE | `/me` | `{password}` → 204. Deletes the caller's own account (see below). |
 | GET | `/me/usage` | → `{usage: {brains, max_brains, storage_bytes, max_storage_bytes, owned: [{id, slug, name, bytes}]}}`. A limit of `0` means none. |
-| POST | `/me/password` | `{current, new}` → `{user}` (other sessions are closed). The account key is wrapped again under the new password: encrypted brains are kept. |
+| POST | `/me/password` | `{current, new}` → `{user}` (other sessions are closed; pending password-reset links and a pending change of address are cancelled). The account key is wrapped again under the new password: encrypted brains are kept. |
 | POST | `/me/recovery-key` | `{password}` → `{recovery_key}`. Makes the recovery key of the account, shown once; it replaces any earlier one. Needs a session that carries the account key (403 `error-brain-locked` otherwise). |
 | POST | `/me/recovery-key/confirm` | → 204. The person says they saved the key; encrypted brains can be created from then on. |
 | GET | `/me/authorizations` | → `{authorizations: [{id, client_id, client_name, scope, created_at, last_used, restrictions: [{brain_id, path, level}]}]}` — the "Connected AIs" |
@@ -79,11 +83,24 @@ exists ([hosting](hosting.md)); otherwise `POST /auth/register` answers 403
 - The account is a member and cannot sign in until
   `POST /auth/verify/{token}` was called with the token of the link:
   `POST /auth/login` answers 403 `error-email-unverified` (only to the
-  right password). A link works once, for 24 hours; a new one replaces the
-  previous one.
+  right password). A link works once, for 24 hours, and confirms the name
+  and password sent with the sign-up it belongs to: signing up again with
+  an unconfirmed address adds a link and replaces nothing, and the first
+  link used cancels the others. "Send the link again" replaces the last
+  link sent. A mailbox gets at most 3 of these messages an hour, sign-ups
+  included (429 beyond).
 - While sign-ups are open, `PATCH /me` does not change `email` at once: it
   sends a link to the new address and answers with `pending_email`, the
   same way whether or not that address is taken.
+
+### Confirming the password
+
+`POST /me/password`, `POST /me/recovery-key`, `DELETE /me` and a `PATCH /me`
+that changes `email` take the current password. A wrong one answers 403
+`error-credentials` and is counted per account, with the settings of
+failed sign-ins (`login_account_attempts`, `login_window_minutes`). Once
+the budget is spent these requests answer 429 `error-rate-limited`
+whatever the password, and the session that sent them is closed.
 
 ### Quotas
 
@@ -98,7 +115,7 @@ not limited.
 | Method | Path | Body → Result |
 |---|---|---|
 | GET | `/invite/{token}` | → `{role, email, inviter, instance_name}` (public) |
-| POST | `/invite/{token}` | `{email, name, password, locale?}` → `{user}` + cookie |
+| POST | `/invite/{token}` | `{email, name, password, locale?}` → `{user}` + cookie. While sign-ups are open: 202 `{pending_email}` and no cookie, whether the address is new or has an account (told to the address only); the account signs in, and gets the grants of the invitation, once the link sent to it was confirmed. Only the link the server e-mailed to the invitation's `email`, accepted with that address, still answers `{user}` + cookie. |
 | GET | `/invitations` | → `{invitations: [{id, role, grants, email, created_by, created_at, expires_at, max_uses, uses, revoked}], now}` (own ones; all for admins, without the `grants` of other people's while sign-ups are open) |
 | POST | `/invitations` | `{role, grants: [{brain_id, path, level}], email?, ttl_hours?, max_uses?, send?}` → `{invitation, url, sent}`. The URL is only returned here. |
 | DELETE | `/invitations/{id}` | → 204 |
@@ -131,9 +148,9 @@ invitation that was not sent by an administrator answers 409
 | GET | `/brains/{brain}/files/{path}` | raw content. Headers: `X-Memex-Hash`, `X-Memex-Seq`, `X-Memex-Updated-At`. `?seq=N` reads an old version, `?download=1` forces a download. |
 | PUT | `/brains/{brain}/files/{path}` | raw body (≤ 50 MB). Query: `mode=overwrite\|create\|merge`, `base=<hash>` (merge), `if_match=<hash>`, `autosave=1` (a save of the editor, see [History entries](#history-entries)). → `{outcome, meta, content?, conflict_path?, conflict_meta?}` |
 | DELETE | `/brains/{brain}/files/{path}` | file or folder (recursive). `?if_match=`. → `{deleted}` |
-| POST | `/brains/{brain}/move` | `{from, to}` → 204 (file or folder; grants follow) |
+| POST | `/brains/{brain}/move` | `{from, to}` → 204 (file or folder; grants follow). 400 `error-path-invalid`, with nothing moved, when a path at the destination would not be valid (too long, for instance). |
 | POST | `/brains/{brain}/folders` | `{path}` → 204 |
-| GET | `/brains/{brain}/history/{path}` | → `{changes: [{seq, path, op, hash, prev_hash, size, author_id, author_name, via, client, commit_oid, at, moved_from, moved_to}]}` newest first: the [entries of the history](#history-entries) |
+| GET | `/brains/{brain}/history/{path}` | → `{changes: [{seq, path, op, hash, prev_hash, size, author_id, author_name, via, client, commit_oid, at, moved_from, moved_to}]}` newest first: the [entries of the history](#history-entries). Below the `owner` level, only what was written since the path was last emptied (deleted or moved away), and 404 for a path that holds no file; the same holds for `?seq=`, for versions read by hash and for the change feeds ([security](security.md#authorization)). |
 | GET | `/brains/{brain}/links/{path}` | → `{outgoing, incoming, unresolved}` |
 | GET | `/brains/{brain}/search?q=&limit=&mode=&include_archived=&folder=` | → `{hits: [{path, title, snippet, score, match}], mode, semantic_available}`. See [Search](#search). |
 | GET | `/brains/{brain}/graph?include_archived=` | → `{nodes: [{path, title, degree, archived?}], edges: [{source, target}]}`. Archived notes and their links are left out unless `include_archived` is set. |
@@ -143,9 +160,9 @@ invitation that was not sent by an administrator answers 409
 | GET | `/brains/{brain}/to-sort?days=&limit=` | → `{notes: [{path, size, updated_at, read_at, reads, level}], total, older_than_days, reads_recorded, now}`: notes nobody modified or read for a long time. |
 | GET | `/brains/{brain}/changes?limit=` | → `{changes, now}` recent activity |
 | GET | `/brains/{brain}/changes?since=&wait=&limit=` | → `{changes, cursor, now}`: the [change feed](integrations.md#change-feed), oldest first from a cursor; `wait` (≤ 30 s) long-polls |
-| GET | `/brains/{brain}/grants` | → `{grants: [{path, user_id, user_name, user_email, level}]}` on folders the caller owns |
-| PUT | `/brains/{brain}/grants` | `{path, user_id, level}` or `{path, email, level}` → 204. See [Sharing by e-mail](#sharing-by-e-mail). |
-| DELETE | `/brains/{brain}/grants?path=&user_id=` | → 204 |
+| GET | `/brains/{brain}/grants` | → `{grants: [{path, user_id, user_name, user_email, level}]}` on the folders the caller owns and everything below them |
+| PUT | `/brains/{brain}/grants` | `{path, user_id, level}` or `{path, email, level}` → 204. See [Sharing by e-mail](#sharing-by-e-mail). 409 `error-grant-owner-above` when the person owns a folder above `path` and `level` is lower than `owner`; 409 `error-last-owner` when it would leave the root without an owner. |
+| DELETE | `/brains/{brain}/grants?path=&user_id=` | → 204. 409 `error-last-owner` for the grant of the last owner of the root. |
 | GET | `/brains/{brain}/shares` | → `{shares: [{id, path, email, level, created_at, expires_at}]}`: shares that wait for an account, on folders the caller owns |
 | DELETE | `/brains/{brain}/shares/{id}` | → 204, cancels a waiting share |
 | POST | `/brains/{brain}/encrypt` | → `{brain}`. Owner of the root only. Encrypts an existing brain; see [Encrypted brains](#encrypted-brains). |
@@ -366,11 +383,12 @@ for an hour has about twelve entries, not a thousand.
 | Method | Path | Body → Result |
 |---|---|---|
 | GET / PATCH | `/admin/settings` | `{instance_name, allow_member_brains, update_mode, registration, max_accounts, max_brains_per_member, max_storage_mb_per_member, brain_encryption, terms_url, privacy_url, login_attempts, login_account_attempts, login_window_minutes, email_channel, public_url, public_url_is_configured}`; PATCH all but the last three. `registration: "open"` without an e-mail channel → 409 `error-registration-no-email`. The three `login_*` values bound failed sign-ins (1 to 100000 attempts, 1 to 1440 minutes; anything else → 400): see [security](security.md#sign-in-limits). See [hosting](hosting.md). |
-| GET | `/admin/audit?before=&limit=` | → `{entries: [{id, at, user_id, actor, client, action, target, detail}]}`. While sign-ups are open, `target` and `detail` are empty on entries about other people's brains, grants and shares. |
+| GET | `/admin/audit?before=&limit=` | → `{entries: [{id, at, user_id, actor, client, action, target, detail}]}`. Once sign-ups have been open (even if they were closed since), `target` and `detail` are empty on entries about other people's brains, grants, shares and webhooks. |
+| GET | `/admin/brains` | → `{brains: [{id, name, owners: [{id, name, email}], private}]}`: every brain of the instance that is not encrypted (and the encrypted ones the caller is a member of), with the owners of its root and nothing of its content. `private` marks a brain the administrator role does not open: one created while sign-ups were open, or by an account created then. See [hosting](hosting.md#administrators-on-an-open-instance). |
 | GET | `/admin/notify/providers` | → `{providers: [{kind, label_key, address, fields: [{name, label_key, secret, required, placeholder, kind, options}]}]}` |
 | GET / POST | `/admin/notify/channels` | POST `{kind, name, config, enabled?}` → `{channel}` |
-| PATCH / DELETE | `/admin/notify/channels/{id}` | PATCH `{name?, config?, enabled?}`. Secret fields come back blank with `<field>_set: true`; send them blank to keep the stored value. |
-| POST | `/admin/notify/channels/{id}/test` | `{to?}` → `{ok, error?}` |
+| PATCH / DELETE | `/admin/notify/channels/{id}` | PATCH `{name?, config?, enabled?}`. Secret fields come back blank with `<field>_set: true`; send them blank to keep the stored value. A change of where the channel connects (host, port, encryption, `api_base`, `url`) must carry every stored secret again, or is refused with `error-channel-secrets-required`. |
+| POST | `/admin/notify/channels/{id}/test` | `{to?}` → `{ok, error?}`. `error` is the status code the provider answered with, or a reason of the server's own; never the body of the answer. |
 | GET | `/admin/semantic` | → the semantic search status (below) |
 | POST | `/admin/semantic` | `{enabled}` → status. Enabling downloads and installs the model in the background when it is missing, then indexes; disabling stops indexing and keeps the vectors. |
 | POST | `/admin/semantic/reindex` | → status. Drops every vector and embeds all notes again. |
@@ -434,6 +452,13 @@ The server sends JSON text frames:
 A change of rights or the end of the session applies to the next event: a connection never
 receives an event its session could not read at that moment, and is closed once the session
 has ended (at the next event that concerns its user, or within 25 seconds).
+
+An account holds at most 32 of these connections at a time, all devices and tabs together,
+and an instance 4096. One more is refused at the handshake with `429` and
+`error-too-many-streams`; the connections in place are not touched, and a place is free again
+as soon as one of them closes. The server pings every 25 seconds and closes a connection
+that has not answered for 80 seconds, so a connection lost without a goodbye does not keep
+its place: a client must answer pings (browsers and WebSocket libraries do).
 
 ## Integrations
 

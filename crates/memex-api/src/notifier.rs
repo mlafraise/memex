@@ -17,7 +17,11 @@ pub struct ChannelCache(Mutex<HashMap<String, Built>>);
 type Built = (String, Arc<dyn Channel>);
 
 impl ChannelCache {
-    fn get(&self, ch: &NotifyChannel) -> Result<Arc<dyn Channel>, NotifyError> {
+    fn get(
+        &self,
+        ch: &NotifyChannel,
+        policy: memex_notify::outgoing::Policy,
+    ) -> Result<Arc<dyn Channel>, NotifyError> {
         let fingerprint = format!("{}:{}", ch.kind, ch.config);
         let mut cache = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((fp, built)) = cache.get(&ch.id) {
@@ -25,7 +29,7 @@ impl ChannelCache {
                 return Ok(built.clone());
             }
         }
-        let built: Arc<dyn Channel> = Arc::from(memex_notify::build(&ch.kind, &ch.config)?);
+        let built: Arc<dyn Channel> = Arc::from(memex_notify::build(&ch.kind, &ch.config, policy)?);
         cache.insert(ch.id.clone(), (fingerprint, built.clone()));
         Ok(built)
     }
@@ -57,7 +61,7 @@ impl AppState {
         lang: &str,
         params: &Params,
     ) -> Result<(), NotifyError> {
-        let channel = self.channels.get(ch)?;
+        let channel = self.channels.get(ch, self.notify_policy())?;
         channel.send(to, &memex_notify::render(event, lang, params)).await
     }
 

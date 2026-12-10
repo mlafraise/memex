@@ -534,6 +534,10 @@ fn provider_stub(status: &'static str, body: &'static str) -> (String, std::sync
 #[test]
 fn notify_channels_from_the_command_line() {
     let i = Instance::new();
+    // The provider stand-ins of this test are on this machine.
+    let mut config = std::fs::read_to_string(i.config()).unwrap();
+    config.push_str("notify_allow_private = true\n");
+    std::fs::write(i.config(), config).unwrap();
     drop(memex_service::Service::open(&i.data()).unwrap());
     add_admin(&i.data(), "ada@example.test");
     assert!(i.ok(&["notify", "list"]).contains("No notification channel yet"));
@@ -589,8 +593,21 @@ fn notify_channels_from_the_command_line() {
 
     // A refusal by the provider is shown as answered, and fails the command.
     let (refusing, _requests) = provider_stub("403 Forbidden", r#"{"message":"API key is invalid"}"#);
-    let out =
-        i.ok(&["notify", "set", "Mail", "--field", &format!("api_base={refusing}"), "--name", "Team mail"]);
+    // Another destination keeps the key only if it is given again.
+    let moved = format!("api_base={refusing}");
+    let kept = i.fails(&["notify", "set", "Mail", "--field", &moved, "--name", "Team mail"]);
+    assert!(kept.contains("api_key") && !kept.contains("re_cli_secret"), "{kept}");
+    let out = i.ok(&[
+        "notify",
+        "set",
+        "Mail",
+        "--field",
+        &moved,
+        "--field",
+        "api_key=re_cli_secret",
+        "--name",
+        "Team mail",
+    ]);
     assert!(out.contains("Team mail"), "{out}");
     let refused = i.fails(&["notify", "test", "Team mail"]);
     assert!(refused.contains("403") && refused.contains("API key is invalid"), "{refused}");
@@ -609,4 +626,108 @@ fn notify_channels_from_the_command_line() {
     assert!(i.ok(&["notify", "remove", "Team mail", "--yes"]).contains("removed"));
     assert!(i.fails(&["notify", "test", "Team mail"]).contains("Team mail"));
     assert!(i.ok(&["notify", "list"]).contains("No notification channel yet"));
+}
+
+/// Every entry of `dir` (itself included) that the group or others can
+/// read, write or enter.
+#[cfg(unix)]
+fn open_to_others(dir: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            found.push(format!("{} {:o}", path.display(), meta.permissions().mode() & 0o777));
+        }
+        if meta.is_dir() {
+            pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    found
+}
+
+/// Started by hand, under an ordinary umask and on a data directory that an
+/// earlier version left readable by everyone, the commands and the server
+/// leave nothing in it that another account of the machine can read: not
+/// the notes, not the database, not what the index and the history write
+/// through their own libraries.
+#[cfg(unix)]
+#[test]
+fn the_data_directory_is_closed_to_other_accounts_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let i = Instance::new();
+    // An installation of an earlier version: 0755 folders, 0644 files.
+    {
+        let service = memex_service::Service::open(&i.data()).unwrap();
+        add_admin(&i.data(), "ada@example.test");
+        let user = service.store.list_users().unwrap().remove(0);
+        let admin = memex_core::Principal {
+            user_id: user.id,
+            user_name: user.name,
+            role: memex_core::Role::Admin,
+            via: memex_core::Via::Web,
+            client: None,
+            restrictions: None,
+            authorization: None,
+            can_write: true,
+            keys: None,
+        };
+        let brain = service.create_brain(&admin, "Agence").unwrap();
+        let mode = memex_service::WriteMode::Overwrite;
+        service.write(&admin, &brain.id, "Clients/brief.md", b"zanzibar".to_vec(), mode).unwrap();
+    }
+    let mut pending = vec![i.data()];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::metadata(&path).unwrap();
+        let open = if meta.is_dir() { 0o055 } else { 0o044 };
+        let mode = meta.permissions().mode() & 0o777 | open;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        if meta.is_dir() {
+            pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    assert!(open_to_others(&i.data()).len() > 10);
+
+    // A maintenance command: closes what was open, and what it writes (a
+    // whole new search index) is closed from the start.
+    i.ok(&["reindex"]);
+    assert_eq!(open_to_others(&i.data()), Vec::<String>::new());
+    i.ok(&["backup"]);
+    assert_eq!(open_to_others(&i.data()), Vec::<String>::new());
+
+    // The server itself, started by hand on a fresh directory.
+    let fresh = Instance::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut config = std::fs::read_to_string(fresh.config()).unwrap();
+    config.push_str(&format!("listen = \"127.0.0.1:{port}\"\nupdate_mode = \"manual\"\n"));
+    std::fs::write(fresh.config(), config).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_memex"))
+        .arg("serve")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("MEMEX_CONFIG", fresh.config())
+        .env("MEMEX_UPDATE_URL", "http://127.0.0.1:1/feed")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut listening = false;
+    for _ in 0..200 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            listening = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let open = open_to_others(&fresh.data());
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(listening, "the server did not start");
+    assert!(fresh.data().join("memex.db").exists());
+    assert_eq!(open, Vec::<String>::new());
 }

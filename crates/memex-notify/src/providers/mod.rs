@@ -26,11 +26,12 @@ pub mod twilio_sms;
 pub mod twilio_whatsapp;
 pub mod webhook;
 
+use crate::outgoing::Policy;
 use crate::{Channel, NotifyError, ProviderSpec};
 use serde_json::Value;
 
 /// Validates a configuration and returns the channel it describes.
-type Builder = fn(&Value) -> Result<Box<dyn Channel>, NotifyError>;
+type Builder = fn(&Value, Policy) -> Result<Box<dyn Channel>, NotifyError>;
 
 /// Every provider, in the order shown in the admin UI.
 const REGISTRY: &[(ProviderSpec, Builder)] = &[
@@ -54,19 +55,24 @@ pub fn provider(kind: &str) -> Option<ProviderSpec> {
 
 /// Validates `config` and builds the channel of the provider `kind`.
 ///
+/// `policy` says what the channel may connect to; HTTP providers refuse a
+/// destination it does not allow, here when it shows in the URL and again
+/// at each message once the host is resolved.
+///
 /// Nothing is sent: an unknown kind, a missing field or an invalid value is
 /// reported as [`NotifyError::Config`].
-pub fn build(kind: &str, config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+pub fn build(kind: &str, config: &Value, policy: Policy) -> Result<Box<dyn Channel>, NotifyError> {
     let (_, builder) = REGISTRY
         .iter()
         .find(|(spec, _)| spec.kind == kind)
         .ok_or_else(|| NotifyError::Config(format!("unknown provider `{kind}`")))?;
-    builder(config)
+    builder(config, policy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{OPEN, STRICT};
     use crate::{AddressKind, Event, FieldKind};
     use serde_json::json;
     use std::collections::HashSet;
@@ -118,11 +124,11 @@ mod tests {
 
     #[test]
     fn build_rejects_unknown_kind_and_bad_shapes() {
-        assert!(matches!(build("nope", &json!({})), Err(NotifyError::Config(_))));
+        assert!(matches!(build("nope", &json!({}), STRICT), Err(NotifyError::Config(_))));
         for spec in providers() {
             for bad in [json!({}), json!(null), json!("text"), json!([1, 2])] {
                 assert!(
-                    matches!(build(spec.kind, &bad), Err(NotifyError::Config(_))),
+                    matches!(build(spec.kind, &bad, STRICT), Err(NotifyError::Config(_))),
                     "{} accepted {bad}",
                     spec.kind
                 );
@@ -132,7 +138,55 @@ mod tests {
 
     #[test]
     fn build_reports_the_kind() {
-        let channel = build("webhook", &json!({ "url": "https://example.org/hook" })).unwrap();
+        let channel = build("webhook", &json!({ "url": "https://example.org/hook" }), STRICT).unwrap();
         assert_eq!(channel.kind(), "webhook");
+    }
+
+    /// A configuration that is complete for `kind`, sending to `base`.
+    fn config_for(kind: &str, base: &str) -> Value {
+        match kind {
+            "resend" => json!({ "api_key": "re_x", "from": "memex@example.org", "api_base": base }),
+            "telegram" => json!({ "bot_token": "123:abc", "api_base": base }),
+            "twilio_sms" | "twilio_whatsapp" => {
+                json!({ "account_sid": "AC1", "auth_token": "t", "from": "+15551234567", "api_base": base })
+            }
+            "webhook" => json!({ "url": base }),
+            other => panic!("no sample configuration for {other}"),
+        }
+    }
+
+    #[test]
+    fn http_providers_refuse_private_and_plain_http_destinations() {
+        let http: Vec<_> = providers().into_iter().filter(|p| p.kind != "smtp").collect();
+        assert_eq!(http.len(), REGISTRY.len() - 1);
+        for spec in http {
+            for refused in ["http://hooks.example.org/in", "https://127.0.0.1:8443/in", "https://[::1]/in"] {
+                let built = build(spec.kind, &config_for(spec.kind, refused), STRICT);
+                assert!(matches!(built, Err(NotifyError::Config(_))), "{} accepted {refused}", spec.kind);
+                // The operator's opt-out lifts the rule.
+                assert!(build(spec.kind, &config_for(spec.kind, refused), OPEN).is_ok(), "{}", spec.kind);
+            }
+            assert!(build(spec.kind, &config_for(spec.kind, "https://hooks.example.org/in"), STRICT).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_providers_resolve_and_refuse_before_connecting() {
+        // `localhost` passes the check of the URL and resolves to this
+        // machine: nothing may be sent, and no connection attempted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+        for spec in providers().into_iter().filter(|p| p.kind != "smtp") {
+            let channel = build(spec.kind, &config_for(spec.kind, &base), STRICT).unwrap();
+            let to = match spec.address {
+                AddressKind::Email => "ada@example.org",
+                AddressKind::Phone => "+33612345678",
+                _ => "123456789",
+            };
+            let error = channel.send(to, &crate::test_support::sample_message()).await.unwrap_err();
+            assert!(matches!(error, NotifyError::Destination(_)), "{}: {error:?}", spec.kind);
+        }
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "a connection was opened");
     }
 }

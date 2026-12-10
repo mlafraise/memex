@@ -1,7 +1,7 @@
 //! Server side of the protocol.
 
 use crate::protocol::*;
-use memex_core::{ChangeOp, Error, ErrorKind, Principal, Result};
+use memex_core::{ChangeOp, Error, ErrorKind, Level, Principal, Result};
 use memex_service::{Service, WriteMode, WriteOutcome};
 
 /// Fingerprint of what `p` may see in the brain. Any change of role, grant
@@ -19,7 +19,7 @@ fn scope(svc: &Service, p: &Principal, brain_id: &str) -> Result<String> {
     let grants: Vec<(String, &str)> = grants.iter().map(|(path, l)| (path.clone(), l.as_str())).collect();
     // An administrator whose role opens nothing here (open registration)
     // has another scope than one who reads everything.
-    let role = if p.is_admin() && !svc.admin_reads_all(p) { "admin-scoped" } else { p.role.as_str() };
+    let role = if p.is_admin() && !svc.admin_reads(p, brain_id) { "admin-scoped" } else { p.role.as_str() };
     let material = serde_json::json!({
         "role": role,
         "grants": grants,
@@ -33,6 +33,14 @@ fn scope(svc: &Service, p: &Principal, brain_id: &str) -> Result<String> {
 /// root, each of its grants and each delegated restriction. Resolving a path
 /// against this list (longest folder wins) gives the level the server itself
 /// would compute, because the level is constant between two listed folders.
+///
+/// With one exception: a folder the caller is denied is not named, unless
+/// a folder listed below it is readable (its name is then known already).
+/// The list would otherwise tell the names of the folders hidden from the
+/// caller, which nothing else does. A client therefore resolves a path in
+/// such a folder to the level of the folder above. Nothing can be read
+/// that way — the server decides on its own — and what a client writes
+/// there is refused like any write it has no right to make.
 fn access_entries(
     svc: &Service,
     p: &Principal,
@@ -42,7 +50,7 @@ fn access_entries(
     let mut paths = std::collections::BTreeSet::from([String::new()]);
     // Grants and restrictions name folders as they are stored.
     let encrypted = svc.store.brain_encrypted(brain_id)?;
-    if encrypted || !svc.admin_reads_all(p) {
+    if encrypted || !svc.admin_reads(p, brain_id) {
         for (path, _) in svc.store.user_grants(brain_id, &p.user_id)? {
             paths.insert(svc.plain_path(brain_id, path)?);
         }
@@ -50,7 +58,18 @@ fn access_entries(
     for r in p.restrictions.iter().flatten().filter(|r| r.brain_id == brain_id) {
         paths.insert(svc.plain_path(brain_id, r.path.clone())?);
     }
-    Ok(paths.into_iter().map(|path| AccessEntry { level: access.level(&path), path }).collect())
+    let entries: Vec<AccessEntry> =
+        paths.into_iter().map(|path| AccessEntry { level: access.level(&path), path }).collect();
+    let named = |entry: &AccessEntry| {
+        entry.level >= Level::Read
+            || entry.path.is_empty()
+            || entries.iter().any(|below| {
+                below.level >= Level::Read
+                    && below.path != entry.path
+                    && memex_core::path::is_prefix(&entry.path, &below.path)
+            })
+    };
+    Ok(entries.iter().filter(|entry| named(entry)).cloned().collect())
 }
 
 /// Full listing of what the caller can see. Used for the first sync and

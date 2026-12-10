@@ -107,6 +107,39 @@ pub fn is_within(path: &str, dir: &str) -> bool {
     dir.is_empty() || path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
 }
 
+/// True when `name` can be the name of a note or of a folder: one segment
+/// of a path the server accepts. The server decides (`NotePath::parse` in
+/// `memex-core`); this is the same rule, checked before the request so
+/// that the dialog can say so at once. Keep the two in step.
+pub fn valid_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.ends_with('.') || name.len() > 255 {
+        return false;
+    }
+    let refused = |c: char| {
+        c.is_control()
+            || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            // Characters that change the direction of the text around them.
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    if name.chars().any(refused) {
+        return false;
+    }
+    if [".git", ".memex", ".trash"].contains(&name.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    // Names Windows reads as a device, whatever follows the first dot.
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return false;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let port = (chars.next(), chars.next());
+    let numbered = matches!(port, (Some(c), None) if c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'));
+    !((prefix == "COM" || prefix == "LPT") && numbered)
+}
+
 /// A user-typed name for a new note: trimmed, `.md` added when there is no extension.
 pub fn note_file_name(name: &str) -> String {
     let name = name.trim().trim_matches('/');
@@ -142,6 +175,57 @@ pub fn host_of(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_server_refuses_are_refused_here() {
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "Meeting: plan",
+            "what?",
+            "a*b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "say \"hi\"",
+            "CON",
+            "con.md",
+            "NUL.tar.gz",
+            "Aux",
+            "prn.txt",
+            "COM1",
+            "lpt9.md",
+            "COM0",
+            "NUL .md",
+            "ends.",
+            ".git",
+            ".Memex",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "tab\there",
+        ] {
+            assert!(!valid_name(bad), "{bad:?} should be refused");
+        }
+        for good in [
+            "brief",
+            "brief.md",
+            " padded ",
+            "Console",
+            "con artist",
+            "COM10",
+            "COM",
+            "nullable.md",
+            "a.con",
+            ".obsidian",
+            "Réunion - plan (v2) [final] #1 & co, 50% + 1 = ok!",
+        ] {
+            assert!(valid_name(good), "{good:?} should be accepted");
+        }
+    }
 
     #[test]
     fn encodes_per_segment() {

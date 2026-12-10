@@ -75,6 +75,14 @@ cargo build -p memex-desktop --example desktop-headless && tests/mcp-interop/run
 
 CI runs all of the above.
 
+Workflows under `.github/workflows` use third-party actions pinned to a
+full commit, with the version in a comment (`uses: owner/action@<sha> # v1.2.3`):
+a tag can be moved, a commit cannot. Dependabot proposes the updates
+(`.github/dependabot.yml`), for the actions and for the three `Cargo.lock`
+files. Each workflow starts from `permissions: contents: read` and a job
+asks for more only where it publishes. `audit.yml` runs `cargo audit` on
+the three lockfiles every week and whenever one changes.
+
 ## What a good change looks like
 
 - **One purpose per pull request**, with tests. A bug fix comes with a test

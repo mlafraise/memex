@@ -19,6 +19,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/admin/settings", get(get_settings).patch(patch_settings))
         .route("/admin/audit", get(audit))
+        .route("/admin/brains", get(brains))
         .route("/admin/notify/providers", get(providers))
         .route("/admin/notify/channels", get(list_channels).post(create_channel))
         .route("/admin/notify/channels/{id}", patch(update_channel).delete(delete_channel))
@@ -174,7 +175,9 @@ async fn audit(
     let entries = state
         .run(move |svc| {
             let mut entries = svc.store.list_audit(q.before, q.limit.unwrap_or(100).clamp(1, 500))?;
-            if svc.registration_open() {
+            // Closing registration does not give back what the log says
+            // of the brains of people who came while it was open.
+            if svc.store.registration_was_open() {
                 for entry in &mut entries {
                     redact_audit(entry, &caller.user.id);
                 }
@@ -185,13 +188,25 @@ async fn audit(
     Ok(Json(json!({ "entries": entries })))
 }
 
+/// Every brain of the instance, for whoever answers for what it hosts: its
+/// name and its owners, and whether the role opens it. Nothing of what a
+/// brain holds is here.
+async fn brains(State(state): State<AppState>, caller: Caller) -> ApiResult<Json<Value>> {
+    let caller = caller.admin()?;
+    let brains = state.run(move |svc| svc.admin_brains(&caller.principal)).await?;
+    Ok(Json(json!({ "brains": brains })))
+}
+
 /// What an administrator reads of an entry where they do not open other
 /// people's brains: that something happened, by whom and when. The name of
 /// the brain, the folder and the person it was shared with are left out,
 /// unless the entry is about what the reader did themself. Deleting an
-/// account is not a way to learn the names of its brains either.
+/// account is not a way to learn the names of its brains either. The
+/// entries of a webhook name the folder it watches, or quote what the
+/// address it calls answered: they are treated alike.
 fn redact_audit(entry: &mut memex_store::AuditEntry, reader: &str) {
-    let about_a_brain = ["brain.", "grant.", "share."].iter().any(|p| entry.action.starts_with(p));
+    let about_a_brain =
+        ["brain.", "grant.", "share.", "webhook."].iter().any(|p| entry.action.starts_with(p));
     let own = entry.user_id.as_deref() == Some(reader) && entry.detail != memex_service::WITH_ACCOUNT;
     if about_a_brain && !own {
         entry.target.clear();
@@ -246,7 +261,8 @@ async fn create_channel(
 ) -> ApiResult<Json<Value>> {
     caller.admin()?;
     let kind = b.kind.take().ok_or_else(|| invalid("kind is required"))?;
-    let channel = state.run(move |svc| admin::create_channel(&svc.store, &kind, b.into())).await?;
+    let policy = state.notify_policy();
+    let channel = state.run(move |svc| admin::create_channel(&svc.store, &kind, b.into(), policy)).await?;
     Ok(Json(json!({ "channel": channel_json(&channel) })))
 }
 
@@ -257,7 +273,8 @@ async fn update_channel(
     Json(b): Json<ChannelBody>,
 ) -> ApiResult<Json<Value>> {
     caller.admin()?;
-    let channel = state.run(move |svc| admin::update_channel(&svc.store, &id, b.into())).await?;
+    let policy = state.notify_policy();
+    let channel = state.run(move |svc| admin::update_channel(&svc.store, &id, b.into(), policy)).await?;
     Ok(Json(json!({ "channel": channel_json(&channel) })))
 }
 
@@ -291,8 +308,13 @@ async fn test_channel(
     let p = params(&[("recipient", &caller.user.name), ("instance", &state.instance_name())]);
     match state.send_on(&channel, to.trim(), Event::Test, &caller.user.locale, &p).await {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
-        // The provider's answer is exactly what the admin needs to fix the configuration.
-        Err(e) => Ok(Json(json!({ "ok": false, "error": e.to_string() }))),
+        // Of what the destination answered, only the status code goes
+        // back: the body of an answer is not the caller's to read, whatever
+        // address the channel was pointed at. The whole answer is logged.
+        Err(e) => {
+            tracing::warn!("test message via {} failed: {e}", channel.name);
+            Ok(Json(json!({ "ok": false, "error": e.public_reason() })))
+        }
     }
 }
 
@@ -326,5 +348,47 @@ async fn update_apply(State(state): State<AppState>, caller: Caller) -> ApiResul
     match state.updater.apply().await {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
         Err(e) => Ok(Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_audit;
+    use memex_store::AuditEntry;
+
+    fn entry(action: &str, by: &str, target: &str, detail: &str) -> AuditEntry {
+        AuditEntry {
+            user_id: Some(by.into()),
+            actor: by.into(),
+            action: action.into(),
+            target: target.into(),
+            detail: detail.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The entries of someone else's webhook name the folder it watches,
+    /// or quote the answer of the address it calls: neither is shown.
+    #[test]
+    fn the_audit_log_hides_the_folders_of_other_people_s_webhooks() {
+        for (action, detail) in [
+            ("webhook.created", "Clients/Martin"),
+            ("webhook.deleted", "Clients/Martin"),
+            ("webhook.disabled", "HTTP 500 from hooks.example.test"),
+            ("grant.set", "lin@example.test → read"),
+            ("brain.created", ""),
+        ] {
+            let mut other = entry(action, "lin", "target-of-lin", detail);
+            redact_audit(&mut other, "admin");
+            assert_eq!((other.target.as_str(), other.detail.as_str()), ("", ""), "{action}");
+            assert_eq!((other.action.as_str(), other.actor.as_str()), (action, "lin"));
+            let mut own = entry(action, "admin", "mine", detail);
+            redact_audit(&mut own, "admin");
+            assert_eq!((own.target.as_str(), own.detail.as_str()), ("mine", detail), "{action}");
+        }
+        // What is not about a brain is left as it is.
+        let mut settings = entry("settings.updated", "other", "", "registration=closed");
+        redact_audit(&mut settings, "admin");
+        assert_eq!(settings.detail, "registration=closed");
     }
 }

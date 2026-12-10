@@ -29,10 +29,21 @@ notify-account-exists-subject = Tu as déjà un compte sur { $instance }
 notify-account-exists-body = Quelqu'un, sans doute toi, a essayé de créer un compte sur { $instance } avec cette adresse, qui en a déjà un. Rien n'a été modifié. Si tu as oublié ton mot de passe, demande-en un nouveau depuis la page de connexion.
 notify-account-exists-action = Se connecter
 
+# --- Changement de l'adresse du compte, annoncé à l'ancienne adresse ---
+notify-email-change-requested-subject = Un changement d'adresse e-mail a été demandé sur { $instance }
+notify-email-change-requested-body = Quelqu'un qui connaît ton mot de passe a demandé à remplacer l'adresse e-mail de ton compte sur { $instance } par { $address }. Rien ne change tant que le lien envoyé à cette adresse n'a pas été ouvert.
+notify-email-change-requested-how = Si c'est toi, il n'y a rien à faire. Sinon, connecte-toi et change ton mot de passe tout de suite : cela annule le changement.
+notify-email-change-requested-action = Se connecter
+notify-email-changed-subject = L'adresse e-mail de ton compte sur { $instance } a changé
+notify-email-changed-body = L'adresse e-mail de ton compte sur { $instance } est maintenant { $address }. Les messages concernant le compte, liens de réinitialisation du mot de passe compris, ne sont plus envoyés à cette adresse-ci.
+notify-email-changed-how = Si c'est toi, il n'y a rien à faire. Sinon, contacte sans attendre les personnes qui gèrent { $instance }.
+
 # --- Dossier partagé avec quelqu'un qui n'a pas encore de compte ---
-notify-share-invitation-subject = « { $brain } » a été partagé avec toi sur { $instance }
-notify-share-invitation-body = { $actor } a partagé le brain « { $brain } » avec toi sur { $instance }, un espace partagé de notes Markdown.
-notify-share-invitation-body-anon = Le brain « { $brain } » a été partagé avec toi sur { $instance }, un espace partagé de notes Markdown.
+# La personne n'a pas de compte : l'objet ne contient aucun texte choisi par
+# un membre, et les noms du message restent entre guillemets.
+notify-share-invitation-subject = Un brain a été partagé avec toi sur { $instance }
+notify-share-invitation-body = Quelqu'un qui signe « { $actor } » a partagé avec toi un brain nommé « { $brain } » sur { $instance }, un espace partagé de notes Markdown.
+notify-share-invitation-body-anon = Un brain nommé « { $brain } » a été partagé avec toi sur { $instance }, un espace partagé de notes Markdown.
 notify-share-invitation-how = Crée un compte avec cette adresse e-mail pour l'ouvrir : il t'attendra dès que ton adresse sera confirmée.
 notify-share-invitation-action = Créer mon compte
 
@@ -64,6 +75,8 @@ notify-event-invitation = Invitation à rejoindre l'instance
 notify-event-password-reset = Réinitialisation du mot de passe
 notify-event-email-verification = Confirmation d'une adresse e-mail
 notify-event-account-exists = Inscription avec une adresse qui a déjà un compte
+notify-event-email-change-requested = Changement d'adresse e-mail demandé
+notify-event-email-changed = Adresse e-mail du compte modifiée
 notify-event-share-invitation = Dossier partagé avec quelqu'un qui n'a pas encore de compte
 notify-event-access-granted = Accès à un brain, un dossier ou une note
 notify-event-ai-connected = Application IA connectée au compte

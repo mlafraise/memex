@@ -2,6 +2,7 @@
 //! same Messages API as SMS, with `whatsapp:` in front of both numbers.
 
 use super::twilio_common::{Account, DEFAULT_API_BASE};
+use crate::outgoing::Policy;
 use crate::{validate_address, AddressKind, Channel, FieldSpec, Message, NotifyError, ProviderSpec};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -28,8 +29,8 @@ struct TwilioWhatsapp {
 }
 
 /// Builds the channel from its JSON configuration.
-pub fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
-    let account = Account::from_config(&SPEC, config)?;
+pub fn build(config: &Value, policy: Policy) -> Result<Box<dyn Channel>, NotifyError> {
+    let account = Account::from_config(&SPEC, config, policy)?;
     let from = whatsapp_address(&account.from)
         .map_err(|_| NotifyError::Config("`from` must be a phone number such as +14155238886".into()))?;
     Ok(Box::new(TwilioWhatsapp { account, from }))
@@ -57,8 +58,15 @@ impl Channel for TwilioWhatsapp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::OPEN;
     use crate::test_support::{sample_message, MockServer};
     use serde_json::json;
+
+    /// Tests talk to a server on this machine, as an operator who allowed
+    /// private destinations would.
+    fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+        super::build(config, OPEN)
+    }
 
     fn config(server: &MockServer) -> Value {
         json!({ "account_sid": "AC123", "auth_token": "tok3n", "from": "+14155238886", "api_base": server.url })

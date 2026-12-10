@@ -160,7 +160,7 @@ impl Service {
         remove_dir(&files_dir)?;
         remove_dir(&history_dir)?;
         let clear = self.vault(brain)?;
-        let sealed = Vault::open_sealed(&files_dir, &history_dir, cipher.clone())?;
+        let sealed = Vault::open_with(&files_dir, &history_dir, Some(cipher.clone()), self.vault_options())?;
         let author =
             Author { name: p.user_name.clone(), email: format!("{}@users.memex.invalid", p.user_id) };
         let files = self.store.list_files(&brain.id)?;

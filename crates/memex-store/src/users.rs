@@ -99,6 +99,39 @@ fn pending_share_from(r: &Row<'_>) -> rusqlite::Result<PendingShare> {
     })
 }
 
+/// What a sign-up link confirms besides the address: the name, password
+/// and language typed with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingCredentials {
+    pub name: String,
+    pub password_hash: String,
+    pub locale: String,
+}
+
+/// A confirmation link: the account, the address it proves, and what was
+/// typed with it when it comes from a sign-up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmailVerification {
+    pub user_id: String,
+    pub email: String,
+    pub credentials: Option<PendingCredentials>,
+}
+
+fn email_verification_from(r: &Row<'_>) -> rusqlite::Result<EmailVerification> {
+    let typed: (Option<String>, Option<String>, Option<String>) =
+        (r.get("name")?, r.get("password_hash")?, r.get("locale")?);
+    Ok(EmailVerification {
+        user_id: r.get("user_id")?,
+        email: r.get("email")?,
+        credentials: match typed {
+            (Some(name), Some(password_hash), Some(locale)) => {
+                Some(PendingCredentials { name, password_hash, locale })
+            }
+            _ => None,
+        },
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -244,27 +277,50 @@ impl Store {
     }
 
     /// Someone signed up again with an address that was never confirmed:
-    /// the pending account takes the new name and password, and its two
-    /// days start again. Does nothing to a confirmed account.
-    pub fn restart_unverified_user(
-        &self,
-        user_id: &str,
-        name: &str,
-        password_hash: &str,
-        locale: &str,
-    ) -> Result<()> {
+    /// the two days the pending account has to be confirmed start again.
+    /// Nothing else of the account changes. Does nothing to a confirmed
+    /// account.
+    pub fn touch_unverified_user(&self, user_id: &str) -> Result<()> {
         self.conn()
             .execute(
-                "UPDATE users SET name = ?2, password_hash = ?3, locale = ?4, created_at = ?5
-                 WHERE id = ?1 AND verified = 0",
-                params![user_id, name, password_hash, locale, memex_core::now()],
+                "UPDATE users SET created_at = ?2 WHERE id = ?1 AND verified = 0",
+                params![user_id, memex_core::now()],
             )
             .map_err(db_err)?;
         Ok(())
     }
 
-    /// Stores the link that proves `user_id` reads `email`. Earlier links
-    /// of the account stop working: only the last message sent counts.
+    /// Remembers the invitation an unconfirmed account was created from.
+    pub fn set_pending_invitation(&self, user_id: &str, invitation_id: &str) -> Result<()> {
+        self.conn()
+            .execute(
+                "UPDATE users SET pending_invitation = ?2 WHERE id = ?1",
+                params![user_id, invitation_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The invitation whose grants wait for the address of `user_id` to be
+    /// confirmed, forgotten by this call.
+    pub fn take_pending_invitation(&self, user_id: &str) -> Result<Option<Invitation>> {
+        self.tx(|c| {
+            let found = c
+                .query_row(
+                    "SELECT i.* FROM users u JOIN invitations i ON i.id = u.pending_invitation
+                     WHERE u.id = ?1",
+                    params![user_id],
+                    invitation_from,
+                )
+                .optional()?;
+            c.execute("UPDATE users SET pending_invitation = NULL WHERE id = ?1", params![user_id])?;
+            Ok(found)
+        })
+    }
+
+    /// Stores the link that proves `user_id` reads `email`, and confirms
+    /// nothing else. Earlier links of the account stop working: only the
+    /// last message sent counts.
     pub fn create_email_verification(
         &self,
         token_hash: &str,
@@ -275,23 +331,88 @@ impl Store {
         self.tx(|c| {
             c.execute("DELETE FROM email_verifications WHERE user_id = ?1", params![user_id])?;
             c.execute(
-                "INSERT INTO email_verifications(token_hash, user_id, email, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![token_hash, user_id, email, expires_at],
+                "INSERT INTO email_verifications(token_hash, user_id, email, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![token_hash, user_id, email, expires_at, memex_core::now()],
             )?;
             Ok(())
         })
     }
 
-    /// Atomically consumes a confirmation link and returns `(user id,
-    /// address)`. `None` when it is unknown, used or expired.
-    pub fn take_email_verification(&self, token_hash: &str) -> Result<Option<(String, String)>> {
+    /// Stores the link of one sign-up: opening it confirms `email` and
+    /// gives the pending account the name and password typed with it.
+    /// Links of other sign-ups with the same address keep working, each
+    /// for what was typed with it.
+    pub fn create_signup_verification(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        email: &str,
+        credentials: &PendingCredentials,
+        expires_at: i64,
+    ) -> Result<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO email_verifications
+                     (token_hash, user_id, email, expires_at, created_at, name, password_hash, locale)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    token_hash,
+                    user_id,
+                    email,
+                    expires_at,
+                    memex_core::now(),
+                    credentials.name,
+                    credentials.password_hash,
+                    credentials.locale
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// "Send the link again": the most recent link of the account gets a
+    /// new token and a new deadline, and confirms what it confirmed before.
+    /// The token it had stops working. Returns what the link is about, or
+    /// `None` when the account has no link at all.
+    pub fn renew_email_verification(
+        &self,
+        user_id: &str,
+        token_hash: &str,
+        expires_at: i64,
+    ) -> Result<Option<EmailVerification>> {
         self.tx(|c| {
-            let found: Option<(String, String)> = c
+            let latest: Option<i64> = c
                 .query_row(
-                    "SELECT user_id, email FROM email_verifications WHERE token_hash = ?1 AND expires_at > ?2",
+                    "SELECT rowid FROM email_verifications WHERE user_id = ?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![user_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(rowid) = latest else { return Ok(None) };
+            c.execute(
+                "UPDATE email_verifications SET token_hash = ?2, expires_at = ?3 WHERE rowid = ?1",
+                params![rowid, token_hash, expires_at],
+            )?;
+            c.query_row(
+                "SELECT * FROM email_verifications WHERE rowid = ?1",
+                params![rowid],
+                email_verification_from,
+            )
+            .optional()
+        })
+    }
+
+    /// Atomically consumes a confirmation link and returns what it
+    /// confirms. `None` when it is unknown, used or expired.
+    pub fn take_email_verification(&self, token_hash: &str) -> Result<Option<EmailVerification>> {
+        self.tx(|c| {
+            let found = c
+                .query_row(
+                    "SELECT * FROM email_verifications WHERE token_hash = ?1 AND expires_at > ?2",
                     params![token_hash, memex_core::now()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    email_verification_from,
                 )
                 .optional()?;
             if found.is_some() {
@@ -301,11 +422,27 @@ impl Store {
         })
     }
 
+    /// The password hash of the most recent sign-up that waits for
+    /// `user_id` to be confirmed, if any.
+    pub fn latest_pending_password_hash(&self, user_id: &str) -> Result<Option<String>> {
+        self.conn()
+            .query_row(
+                "SELECT password_hash FROM email_verifications
+                 WHERE user_id = ?1 AND password_hash IS NOT NULL AND expires_at > ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![user_id, memex_core::now()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
     /// The address a confirmation link was last sent to and not opened yet.
     pub fn pending_email(&self, user_id: &str) -> Result<Option<String>> {
         self.conn()
             .query_row(
-                "SELECT email FROM email_verifications WHERE user_id = ?1 AND expires_at > ?2",
+                "SELECT email FROM email_verifications WHERE user_id = ?1 AND expires_at > ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 params![user_id, memex_core::now()],
                 |r| r.get(0),
             )
@@ -315,15 +452,49 @@ impl Store {
 
     /// Records that `user_id` proved they read `email`: it becomes the
     /// address of the account, which may sign in from now on.
-    pub fn confirm_email(&self, user_id: &str, email: &str) -> Result<()> {
+    ///
+    /// `credentials` are those of the sign-up link that was opened: an
+    /// account that was never confirmed takes them, a confirmed one never
+    /// does. Every other link of the account stops working, and so do its
+    /// password-reset links when the address changes: they were sent to
+    /// the address it had.
+    pub fn confirm_email(
+        &self,
+        user_id: &str,
+        email: &str,
+        credentials: Option<&PendingCredentials>,
+    ) -> Result<()> {
+        self.tx(|c| {
+            if let Some(typed) = credentials {
+                c.execute(
+                    "UPDATE users SET name = ?2, password_hash = ?3, locale = ?4
+                     WHERE id = ?1 AND verified = 0",
+                    params![user_id, typed.name, typed.password_hash, typed.locale],
+                )?;
+            }
+            c.execute(
+                "DELETE FROM password_resets
+                 WHERE user_id = ?1 AND EXISTS (SELECT 1 FROM users WHERE id = ?1 AND email <> ?2)",
+                params![user_id, email],
+            )?;
+            c.execute("UPDATE users SET email = ?2, verified = 1 WHERE id = ?1", params![user_id, email])?;
+            c.execute("DELETE FROM email_verifications WHERE user_id = ?1", params![user_id])?;
+            Ok(())
+        })
+        .map_err(|e| match e {
+            e if e.code == "error-exists" => {
+                Error::conflict("error-email-taken", "this e-mail address is already used")
+            }
+            e => e,
+        })
+    }
+
+    /// Forgets every confirmation link of an account: pending sign-ups and
+    /// a pending change of address.
+    pub fn delete_email_verifications(&self, user_id: &str) -> Result<()> {
         self.conn()
-            .execute("UPDATE users SET email = ?2, verified = 1 WHERE id = ?1", params![user_id, email])
-            .map_err(|e| match db_err(e) {
-                e if e.code == "error-exists" => {
-                    Error::conflict("error-email-taken", "this e-mail address is already used")
-                }
-                e => e,
-            })?;
+            .execute("DELETE FROM email_verifications WHERE user_id = ?1", params![user_id])
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -399,8 +570,15 @@ impl Store {
             .map_err(db_err)?;
         conn.execute("DELETE FROM oauth_tokens WHERE refresh_expires <= ?1", params![now]).map_err(db_err)?;
         conn.execute("DELETE FROM password_resets WHERE expires_at <= ?1", params![now]).map_err(db_err)?;
-        conn.execute("DELETE FROM email_verifications WHERE expires_at <= ?1", params![now])
-            .map_err(db_err)?;
+        // The links of an account that was never confirmed are kept until
+        // the account itself is purged: "send it again" renews the last
+        // one, with what was typed at sign-up.
+        conn.execute(
+            "DELETE FROM email_verifications WHERE expires_at <= ?1
+             AND user_id IN (SELECT id FROM users WHERE verified = 1)",
+            params![now],
+        )
+        .map_err(db_err)?;
         conn.execute("DELETE FROM pending_shares WHERE expires_at <= ?1", params![now]).map_err(db_err)?;
         // A day after they expired, so that a used link answers the same
         // as an unknown one only once nobody could confuse the two.
@@ -417,6 +595,14 @@ impl Store {
                 "INSERT INTO password_resets(token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
                 params![token_hash, user_id, expires_at],
             )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Makes every reset link of an account worthless, used or not.
+    pub fn delete_password_resets(&self, user_id: &str) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM password_resets WHERE user_id = ?1", params![user_id])
             .map_err(db_err)?;
         Ok(())
     }
@@ -661,6 +847,96 @@ impl Store {
         })
     }
 
+    /// First half of [`Store::rebase_grants`]: makes every grant located at
+    /// or below `from` also apply at the same place under `to`, and leaves
+    /// the grants of `from` alone. A grant already present at the
+    /// destination is kept as it is.
+    ///
+    /// A folder move calls this before it records the moved files, so that
+    /// nobody is ever told about a path whose rights are not in place yet,
+    /// and [`Store::rebase_grants`] once the move is done. The returned
+    /// value undoes the copy if the move fails in between.
+    pub fn copy_grants(&self, brain_id: &str, from: &str, to: &str) -> Result<GrantsCopy> {
+        self.tx(|c| {
+            let before = grants_under(c, brain_id, to)?;
+            let skip = from.len() as i64 + 1;
+            for (table, key) in GRANT_TABLES {
+                c.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO {table}({key}, brain_id, path, level)
+                         SELECT {key}, brain_id, ?3 || substr(path, ?4), level FROM {table}
+                         WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?5 ESCAPE '\\')"
+                    ),
+                    params![brain_id, from, to, skip, like_prefix(from)],
+                )?;
+            }
+            Ok(GrantsCopy { brain_id: brain_id.to_string(), to: to.to_string(), before })
+        })
+    }
+
+    /// Removes what [`Store::copy_grants`] added, and nothing else.
+    pub fn undo_grants_copy(&self, copy: &GrantsCopy) -> Result<()> {
+        self.tx(|c| {
+            let now = grants_under(c, &copy.brain_id, &copy.to)?;
+            for (table, key, holder, path) in now.into_iter().filter(|row| !copy.before.contains(row)) {
+                c.execute(
+                    &format!("DELETE FROM {table} WHERE brain_id = ?1 AND path = ?2 AND {key} = ?3"),
+                    params![copy.brain_id, path, holder],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Ids of the users holding an owner grant on the root of a brain.
+    pub fn root_owner_ids(&self, brain_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT user_id FROM grants WHERE brain_id = ?1 AND path = '' AND level = 'owner'")
+            .map_err(db_err)?;
+        let rows = st.query_map(params![brain_id], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    /// True for a brain created while anyone could sign up, or by an
+    /// account created then: the administrator role never opens it,
+    /// whatever the `registration` setting became since. Set once, when
+    /// the brain is created.
+    pub fn brain_private_from_admins(&self, brain_id: &str) -> Result<bool> {
+        self.conn()
+            .query_row("SELECT private_from_admins FROM brains WHERE id = ?1", params![brain_id], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .map(|flag| flag.unwrap_or(0) != 0)
+            .map_err(db_err)
+    }
+
+    /// True when the account `user_id` was created while anyone could sign
+    /// up, or created or holds a grant on a brain that the administrator
+    /// role does not open (see [`Store::brain_private_from_admins`]).
+    pub fn user_has_private_brains(&self, user_id: &str) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND joined_open = 1)
+                     OR EXISTS(
+                     SELECT 1 FROM brains b WHERE b.private_from_admins = 1 AND (
+                         b.created_by = ?1
+                         OR EXISTS(SELECT 1 FROM grants g WHERE g.brain_id = b.id AND g.user_id = ?1)))",
+                params![user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|found| found != 0)
+            .map_err(db_err)
+    }
+
+    /// True once the `registration` setting has been `open`, even if it
+    /// was closed again since.
+    pub fn registration_was_open(&self) -> bool {
+        self.registration_open()
+            || matches!(self.get_setting(REGISTRATION_WAS_OPEN), Ok(Some(v)) if v == "true")
+    }
+
     /// Removes grants at or below `path` after a folder deletion — except
     /// `none` grants, which keep hiding the deleted folder's history.
     pub fn delete_grants_under(&self, brain_id: &str, path: &str) -> Result<()> {
@@ -782,6 +1058,29 @@ impl Store {
         Ok(())
     }
 
+    /// Gives an invitation the token of the link the server sends to its
+    /// address (see [`Store::get_invitation_by_mail_token`]).
+    pub fn set_invitation_mail_token(&self, id: &str, token_hash: &str) -> Result<()> {
+        self.conn()
+            .execute("UPDATE invitations SET mail_token_hash = ?2 WHERE id = ?1", params![id, token_hash])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The invitation a link sent by the server itself leads to. Its
+    /// author never saw this token: whoever comes with it reads the
+    /// mailbox the invitation names.
+    pub fn get_invitation_by_mail_token(&self, token_hash: &str) -> Result<Option<Invitation>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM invitations WHERE mail_token_hash = ?1",
+                params![token_hash],
+                invitation_from,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
     pub fn get_invitation_by_token(&self, token_hash: &str) -> Result<Option<Invitation>> {
         self.conn()
             .query_row(
@@ -857,6 +1156,44 @@ impl Store {
 }
 
 /// `LIKE` pattern matching everything strictly below `path`.
+/// Setting that remembers that registration was open at some point.
+pub const REGISTRATION_WAS_OPEN: &str = "registration_was_open";
+
+/// The tables holding rights on folders, with the column naming who holds
+/// them.
+const GRANT_TABLES: [(&str, &str); 3] =
+    [("grants", "user_id"), ("oauth_authorization_scopes", "authorization_id"), ("api_key_grants", "key_id")];
+
+/// `(table, holder column, holder, path)` of one right on a folder.
+type GrantRow = (&'static str, &'static str, String, String);
+
+/// What [`Store::copy_grants`] found at the destination before it copied
+/// anything there.
+#[derive(Debug, Clone)]
+pub struct GrantsCopy {
+    brain_id: String,
+    to: String,
+    before: Vec<GrantRow>,
+}
+
+/// Every right located at or below `path`, in the three tables.
+fn grants_under(c: &rusqlite::Connection, brain_id: &str, path: &str) -> rusqlite::Result<Vec<GrantRow>> {
+    let mut out = Vec::new();
+    for (table, key) in GRANT_TABLES {
+        let mut st = c.prepare(&format!(
+            "SELECT {key}, path FROM {table}
+             WHERE brain_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')"
+        ))?;
+        let rows = st.query_map(params![brain_id, path, like_prefix(path)], |r| {
+            Ok((table, key, r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn like_prefix(path: &str) -> String {
     let escaped = path.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
     if escaped.is_empty() {
@@ -1011,5 +1348,224 @@ pub(crate) mod tests {
         assert_eq!(s.peek_password_reset("r").unwrap().as_deref(), Some(u.id.as_str()));
         assert_eq!(s.take_password_reset("r").unwrap().as_deref(), Some(u.id.as_str()));
         assert!(s.take_password_reset("r").unwrap().is_none());
+        // Every link of the account goes at once, used or not.
+        s.create_password_reset("r2", &u.id, now() + 100).unwrap();
+        s.create_password_reset("r3", &u.id, now() + 100).unwrap();
+        s.delete_password_resets(&u.id).unwrap();
+        assert!(s.peek_password_reset("r2").unwrap().is_none());
+        assert!(s.peek_password_reset("r3").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_sign_up_link_carries_what_was_typed_with_it() {
+        let s = Store::memory().unwrap();
+        let pending = User {
+            id: new_id(),
+            email: "ada@x.io".into(),
+            name: "First".into(),
+            role: Role::Member,
+            locale: "en".into(),
+            disabled: false,
+            created_at: now(),
+        };
+        s.create_unverified_user(&pending, "").unwrap();
+        let typed = |name: &str, hash: &str| PendingCredentials {
+            name: name.into(),
+            password_hash: hash.into(),
+            locale: "fr".into(),
+        };
+        s.create_signup_verification("one", &pending.id, "ada@x.io", &typed("One", "h1"), now() + 100)
+            .unwrap();
+        s.create_signup_verification("two", &pending.id, "ada@x.io", &typed("Two", "h2"), now() + 100)
+            .unwrap();
+        // Nothing typed reaches the account before a link is opened.
+        assert_eq!(s.get_password_hash(&pending.id).unwrap().as_deref(), Some(""));
+        assert_eq!(s.latest_pending_password_hash(&pending.id).unwrap().as_deref(), Some("h2"));
+
+        // Renewing replaces the token of the last link, not what it confirms.
+        let renewed = s.renew_email_verification(&pending.id, "two-again", now() + 100).unwrap().unwrap();
+        assert_eq!(renewed.credentials, Some(typed("Two", "h2")));
+        assert!(s.take_email_verification("two").unwrap().is_none());
+
+        let link = s.take_email_verification("one").unwrap().unwrap();
+        assert_eq!(link.credentials, Some(typed("One", "h1")));
+        s.confirm_email(&link.user_id, &link.email, link.credentials.as_ref()).unwrap();
+        let (user, hash) = s.get_user_by_email("ada@x.io").unwrap().unwrap();
+        assert_eq!((user.name.as_str(), user.locale.as_str(), hash.as_str()), ("One", "fr", "h1"));
+        assert!(s.is_verified(&user.id).unwrap());
+        assert!(s.take_email_verification("two-again").unwrap().is_none(), "the other links are gone");
+
+        // Credentials never reach an account that is already confirmed.
+        s.confirm_email(&user.id, "ada@x.io", Some(&typed("Late", "h3"))).unwrap();
+        assert_eq!(s.get_password_hash(&user.id).unwrap().as_deref(), Some("h1"));
+    }
+
+    #[test]
+    fn expired_links_of_an_unconfirmed_account_wait_for_a_renewal() {
+        let s = Store::memory().unwrap();
+        let confirmed = user(&s, "a@x.io", Role::Member);
+        let mut pending = confirmed.clone();
+        pending.id = new_id();
+        pending.email = "b@x.io".into();
+        s.create_unverified_user(&pending, "").unwrap();
+        let typed = PendingCredentials { name: "B".into(), password_hash: "h".into(), locale: "en".into() };
+        s.create_signup_verification("old", &pending.id, "b@x.io", &typed, now() - 1).unwrap();
+        s.create_email_verification("change", &confirmed.id, "new@x.io", now() - 1).unwrap();
+        s.purge_expired().unwrap();
+        assert!(s.take_email_verification("old").unwrap().is_none(), "expired all the same");
+        assert!(s.renew_email_verification(&confirmed.id, "x", now() + 100).unwrap().is_none());
+        let renewed = s.renew_email_verification(&pending.id, "new", now() + 100).unwrap().unwrap();
+        assert_eq!(renewed.credentials, Some(typed));
+        assert!(s.take_email_verification("new").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_invitation_has_a_second_token_for_the_mailbox() {
+        let s = Store::memory().unwrap();
+        let u = user(&s, "a@x.io", Role::Admin);
+        let inv = Invitation {
+            id: new_id(),
+            role: Role::Guest,
+            grants: vec![],
+            email: Some("lin@x.io".into()),
+            created_by: u.id.clone(),
+            created_at: now(),
+            expires_at: now() + 1000,
+            max_uses: 1,
+            uses: 0,
+            revoked: false,
+        };
+        s.create_invitation(&inv, "shown").unwrap();
+        assert!(s.get_invitation_by_mail_token("shown").unwrap().is_none());
+        s.set_invitation_mail_token(&inv.id, "mailed").unwrap();
+        assert_eq!(s.get_invitation_by_mail_token("mailed").unwrap().unwrap().id, inv.id);
+        assert!(s.get_invitation_by_token("mailed").unwrap().is_none());
+
+        // The invitation an unconfirmed account came from is told once.
+        let guest = user(&s, "lin@x.io", Role::Guest);
+        s.set_pending_invitation(&guest.id, &inv.id).unwrap();
+        assert_eq!(s.take_pending_invitation(&guest.id).unwrap().unwrap().id, inv.id);
+        assert!(s.take_pending_invitation(&guest.id).unwrap().is_none());
+    }
+
+    fn grant(store: &Store, brain: &Brain, path: &str, user: &User, level: Level) {
+        let g = Grant { brain_id: brain.id.clone(), path: path.into(), user_id: user.id.clone(), level };
+        store.set_grant(&g).unwrap();
+    }
+
+    #[test]
+    fn grants_are_copied_ahead_of_a_move_and_the_copy_can_be_undone() {
+        let s = Store::memory().unwrap();
+        let owner = user(&s, "o@x.io", Role::Admin);
+        let reader = user(&s, "r@x.io", Role::Member);
+        let b = brain(&s, "b", &owner);
+        grant(&s, &b, "", &reader, Level::Read);
+        grant(&s, &b, "Hidden", &reader, Level::None);
+        grant(&s, &b, "Hidden/Deep", &owner, Level::Owner);
+        // Already at the destination: kept as it is, and never undone.
+        grant(&s, &b, "Shown/Deep", &owner, Level::Read);
+        let sorted = |user: &User| {
+            let mut grants = s.user_grants(&b.id, &user.id).unwrap();
+            grants.sort();
+            grants
+        };
+        let before = (sorted(&reader), sorted(&owner));
+
+        let copy = s.copy_grants(&b.id, "Hidden", "Shown").unwrap();
+        assert_eq!(
+            sorted(&reader),
+            vec![("".into(), Level::Read), ("Hidden".into(), Level::None), ("Shown".into(), Level::None)]
+        );
+        assert_eq!(
+            sorted(&owner),
+            vec![("Hidden/Deep".into(), Level::Owner), ("Shown/Deep".into(), Level::Read)]
+        );
+        s.undo_grants_copy(&copy).unwrap();
+        assert_eq!((sorted(&reader), sorted(&owner)), before);
+
+        // Copy, then the second half of the move: the same as one rebase.
+        s.copy_grants(&b.id, "Hidden", "Shown").unwrap();
+        s.rebase_grants(&b.id, "Hidden", "Shown").unwrap();
+        assert_eq!(
+            sorted(&reader),
+            vec![("".into(), Level::Read), ("Hidden".into(), Level::None), ("Shown".into(), Level::None)]
+        );
+        assert_eq!(sorted(&owner), vec![("Shown/Deep".into(), Level::Read)]);
+        assert_eq!(s.root_owner_ids(&b.id).unwrap(), Vec::<String>::new());
+        grant(&s, &b, "", &owner, Level::Owner);
+        assert_eq!(s.root_owner_ids(&b.id).unwrap(), vec![owner.id.clone()]);
+    }
+
+    #[test]
+    fn what_is_created_while_registration_is_open_is_marked_for_good() {
+        let s = Store::memory().unwrap();
+        let early = user(&s, "early@x.io", Role::Member);
+        let team = brain(&s, "team", &early);
+        assert!(!s.registration_was_open());
+
+        s.set_setting("registration", "open").unwrap();
+        let lin = user(&s, "lin@x.io", Role::Member);
+        let journal = brain(&s, "journal", &lin);
+        let shared = brain(&s, "shared", &early);
+        s.set_setting("registration", "closed").unwrap();
+        // Opened and closed more than once: remembered once.
+        s.set_setting("registration", "open").unwrap();
+        s.set_setting("registration", "closed").unwrap();
+        let later = brain(&s, "later", &lin);
+        let after = brain(&s, "after", &early);
+        let late = user(&s, "late@x.io", Role::Member);
+
+        assert!(s.registration_was_open() && !s.registration_open());
+        let private = |b: &Brain| s.brain_private_from_admins(&b.id).unwrap();
+        assert!(private(&journal) && private(&shared) && private(&later));
+        assert!(!private(&team) && !private(&after));
+        assert!(s.user_has_private_brains(&lin.id).unwrap());
+        // Created the brain `shared` while registration was open.
+        assert!(s.user_has_private_brains(&early.id).unwrap());
+        assert!(!s.user_has_private_brains(&late.id).unwrap());
+        grant(&s, &journal, "Notes", &late, Level::Read);
+        assert!(s.user_has_private_brains(&late.id).unwrap());
+        // A brain that does not exist is nobody's to open.
+        assert!(!s.brain_private_from_admins("missing").unwrap());
+    }
+
+    /// An instance that is open when it is upgraded: everything it holds
+    /// was out of the administrators' reach, and stays so.
+    #[test]
+    fn the_migration_marks_what_an_open_instance_holds() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &crate::schema::MIGRATIONS[..11] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users(id, email, name, password_hash, role, created_at)
+             VALUES ('u1', 'lin@x.io', 'lin', 'h', 'member', 1);
+             INSERT INTO brains(id, slug, name, created_by, created_at) VALUES ('b1', 'journal', 'Journal', 'u1', 1);
+             INSERT INTO settings(key, value) VALUES ('registration', 'open');",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        assert_eq!(s.schema_version().unwrap() as usize, crate::schema::MIGRATIONS.len());
+        s.set_setting("registration", "closed").unwrap();
+        assert!(s.brain_private_from_admins("b1").unwrap());
+        assert!(s.user_has_private_brains("u1").unwrap());
+        assert!(s.registration_was_open());
+
+        // Upgraded while closed: nothing is marked.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &crate::schema::MIGRATIONS[..11] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users(id, email, name, password_hash, role, created_at)
+             VALUES ('u1', 'lin@x.io', 'lin', 'h', 'member', 1);
+             INSERT INTO brains(id, slug, name, created_by, created_at) VALUES ('b1', 'journal', 'Journal', 'u1', 1);",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        assert!(!s.brain_private_from_admins("b1").unwrap());
+        assert!(!s.user_has_private_brains("u1").unwrap() && !s.registration_was_open());
     }
 }

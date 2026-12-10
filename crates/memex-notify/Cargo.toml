@@ -16,6 +16,8 @@ url.workspace = true
 sha2.workspace = true
 hex.workspace = true
 hmac = "0.12"
+# Identifies each message sent to a webhook.
+uuid.workspace = true
 # Resolving the host of an outgoing webhook before connecting to it.
 tokio = { workspace = true }
 # rustls only: no native-tls / OpenSSL anywhere in the dependency tree.

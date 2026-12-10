@@ -9,9 +9,9 @@
 //! - every step leaves a state from which the next pass converges, whatever
 //!   was or was not saved when the previous pass stopped.
 
-use crate::ignore::{is_ignored, TEMP_PREFIX};
+use crate::ignore::{is_ignored, is_misnamed, TEMP_PREFIX};
 use crate::protocol::*;
-use memex_core::path::is_prefix;
+use memex_core::path::{is_prefix, join_under};
 use memex_core::{content_hash, Error, ErrorKind, Level, NotePath, Result, MAX_FILE_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,11 +34,58 @@ pub trait Transport {
     fn snapshot(&self) -> Result<Snapshot>;
     fn changes(&self, since: i64) -> Result<ChangesPage>;
     fn blob(&self, path: &str, hash: &str) -> Result<Vec<u8>>;
+    /// Writes the content [`Transport::blob`] would return to `out`, piece
+    /// by piece when the transport can: a download then goes to the disk
+    /// without being held in memory. An error of `out` (it refuses what
+    /// goes past the largest file a brain accepts) is returned as it is.
+    fn blob_to(&self, path: &str, hash: &str, out: &mut dyn BlobSink) -> Result<()> {
+        out.put(&self.blob(path, hash)?)
+    }
     fn push(&self, req: &PushRequest) -> Result<PushResponse>;
     /// Moves a file or a folder on the server, keeping its history. The
     /// default refuses, which makes the client fall back to delete + put.
     fn rename(&self, _from: &str, _to: &str) -> Result<()> {
         Err(Error::invalid("error-unsupported", "this transport cannot move files"))
+    }
+}
+
+/// Where a download is written (see [`Transport::blob_to`]).
+pub trait BlobSink {
+    /// Takes the next piece of the content.
+    fn put(&mut self, piece: &[u8]) -> Result<()>;
+}
+
+/// Margin over [`MAX_FILE_SIZE`] accepted in a download.
+const DOWNLOAD_MARGIN: u64 = 1024 * 1024;
+
+/// The largest download a client accepts: the largest file of a brain, and
+/// a margin. No server sends more; one that tries is stopped there instead
+/// of filling the memory or the disk of the device.
+pub const MAX_DOWNLOAD: u64 = MAX_FILE_SIZE + DOWNLOAD_MARGIN;
+
+/// The error for a download that goes past the bound.
+pub(crate) fn download_too_large() -> Error {
+    Error::new(ErrorKind::TooLarge, "error-too-large", "the server sent more than a file can hold")
+}
+
+/// A download on its way to a temporary file: hashed as it goes, and
+/// refused past `limit`.
+struct Download<'a> {
+    file: &'a mut fs::File,
+    hasher: blake3::Hasher,
+    written: u64,
+    limit: u64,
+}
+
+impl BlobSink for Download<'_> {
+    fn put(&mut self, piece: &[u8]) -> Result<()> {
+        self.written += piece.len() as u64;
+        if self.written > self.limit {
+            return Err(download_too_large());
+        }
+        self.hasher.update(piece);
+        self.file.write_all(piece)?;
+        Ok(())
     }
 }
 
@@ -235,6 +282,8 @@ pub struct SyncClient<T: Transport> {
     quarantine: Option<Quarantine>,
     gate: Option<Gate>,
     on_access: Option<AccessObserver>,
+    /// See [`MAX_DOWNLOAD`]; lowered by tests.
+    max_download: u64,
 }
 
 /// Largest batch of content sent in one push request.
@@ -251,6 +300,19 @@ const SCAN_ATTEMPTS: u32 = 5;
 /// Code of the error returned when the folder never held still: nothing is
 /// wrong, the pass is simply due again.
 pub const BUSY_ERROR: &str = "error-busy";
+
+/// Code reported for a file or a folder that does not sync because of its
+/// name (see `NotePath::parse` for what a name may be).
+pub const MISNAMED_ERROR: &str = "error-path-invalid";
+
+/// What a scan of the replica found.
+struct Scanned {
+    files: BTreeMap<String, LocalFile>,
+    /// Files over the size limit.
+    oversized: Vec<String>,
+    /// Files and folders whose name no brain accepts.
+    misnamed: Vec<String>,
+}
 
 /// Size and modification time, enough to notice that a file changed.
 type Stamp = (i64, u64);
@@ -355,7 +417,13 @@ impl<T: Transport> SyncClient<T> {
             quarantine: None,
             gate: None,
             on_access: None,
+            max_download: MAX_DOWNLOAD,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_download(&mut self, bytes: u64) {
+        self.max_download = bytes;
     }
 
     /// Enables the quarantine: local edits the server refuses are rolled
@@ -389,8 +457,18 @@ impl<T: Transport> SyncClient<T> {
 
     /// The saved state. A missing, empty or unreadable file is "no state":
     /// the next pass takes a snapshot and reconciles with what is on disk.
+    ///
+    /// A path that is not a valid name is forgotten here. A version of
+    /// Memex that allowed more characters may have synced such a file; it
+    /// is not scanned any more, and a tracked file that is not found by the
+    /// scan reads as deleted locally. Forgotten, it is simply a file that
+    /// does not sync: it stays on this device and on the server.
     pub fn state(&self) -> SyncState {
-        fs::read(&self.state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut state: SyncState =
+            fs::read(&self.state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        state.files.retain(|path, _| NotePath::parse(path).is_ok());
+        state.stat.retain(|path, _| NotePath::parse(path).is_ok());
+        state
     }
 
     fn save_state(&self, state: &SyncState) -> Result<()> {
@@ -410,12 +488,14 @@ impl<T: Transport> SyncClient<T> {
     }
 
     /// Validates the path: nothing coming from the server can escape `root`.
+    /// Checked twice: the name must be one a brain accepts, and joined to
+    /// the root by the rules of this platform it must still be below it.
     fn full_path(&self, path: &str) -> Result<PathBuf> {
         let p = NotePath::parse(path)?;
         if p.is_root() {
             return Err(Error::invalid("error-path-invalid", "the root is not a file"));
         }
-        Ok(self.root.join(p.as_str()))
+        join_under(&self.root, p.as_str())
     }
 
     /// True when a component of `path` is a symbolic link: following it
@@ -429,17 +509,40 @@ impl<T: Transport> SyncClient<T> {
     }
 
     fn write_local(&self, path: &str, bytes: &[u8], expect: Expect) -> Result<Written> {
+        self.write_local_with(path, expect, |file| Ok(file.write_all(bytes)?))
+    }
+
+    /// Puts at `path` what `fill` writes, when the local file is in the
+    /// `expect`ed state. `fill` writes to a temporary file next to the
+    /// destination; if it fails nothing is left behind.
+    fn write_local_with(
+        &self,
+        path: &str,
+        expect: Expect,
+        fill: impl FnOnce(&mut fs::File) -> Result<()>,
+    ) -> Result<Written> {
         let full = self.full_path(path)?;
         if self.crosses_symlink(path) || full.is_dir() {
             return Ok(Written::Blocked);
         }
         let dir = full.parent().unwrap_or(&self.root);
+        // The folders that are missing, deepest first: made below, and
+        // removed again if the file never comes.
+        let missing: Vec<&Path> = dir.ancestors().take_while(|folder| !folder.exists()).collect();
         if fs::create_dir_all(dir).is_err() {
             // A file sits where a folder is needed.
             return Ok(Written::Blocked);
         }
         let mut tmp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir)?;
-        tmp.write_all(bytes)?;
+        if let Err(e) = fill(tmp.as_file_mut()) {
+            drop(tmp);
+            for folder in missing {
+                if fs::remove_dir(folder).is_err() {
+                    break;
+                }
+            }
+            return Err(e);
+        }
         // The state will say that this content is on disk: make it true
         // before the state can be saved.
         tmp.as_file().sync_all()?;
@@ -535,7 +638,7 @@ impl<T: Transport> SyncClient<T> {
                 (Some(tag), n) => format!(" ({tag} {} {n})", stamp_text()),
             };
             let rel = parent.join(&format!("{stem}{suffix}{ext}"))?;
-            let full = q.dir.join(rel.as_str());
+            let full = join_under(&q.dir, rel.as_str())?;
             if fs::symlink_metadata(&full).is_err() {
                 return Ok((full, format!("{}/{}", q.label, rel)));
             }
@@ -567,16 +670,15 @@ impl<T: Transport> SyncClient<T> {
 
     /// `path → hash` of every syncable local file, reading only the files
     /// whose size or modification time differ from `cache`. Also returns the
-    /// files that are too large to sync.
-    fn scan(
-        &self,
-        cache: &BTreeMap<String, StatEntry>,
-    ) -> Result<(BTreeMap<String, LocalFile>, Vec<String>)> {
+    /// files that are too large to sync, and the files and folders whose
+    /// name no brain accepts.
+    fn scan(&self, cache: &BTreeMap<String, StatEntry>) -> Result<Scanned> {
         struct Walk<'a> {
             cache: &'a BTreeMap<String, StatEntry>,
             started: i64,
             out: BTreeMap<String, LocalFile>,
             oversized: Vec<String>,
+            misnamed: Vec<String>,
             /// Something listed was gone when it was looked at: the folder
             /// is being reorganized under the walk.
             unstable: bool,
@@ -600,7 +702,11 @@ impl<T: Transport> SyncClient<T> {
                     // Skips reserved names and anything the server would refuse.
                     if NotePath::parse(&rel).is_ok() {
                         walk(&entry.path(), &rel, w)?;
+                    } else if is_misnamed(&rel) {
+                        w.misnamed.push(rel);
                     }
+                } else if ft.is_file() && is_misnamed(&rel) {
+                    w.misnamed.push(rel);
                 } else if ft.is_file() && !is_ignored(&rel) {
                     let Ok(meta) = entry.metadata() else {
                         w.unstable = true;
@@ -638,11 +744,14 @@ impl<T: Transport> SyncClient<T> {
                 started: now_ns(),
                 out: BTreeMap::new(),
                 oversized: Vec::new(),
+                misnamed: Vec::new(),
                 unstable: false,
             };
             walk(&self.root, "", &mut w)?;
             if !w.unstable {
-                return Ok((w.out, w.oversized));
+                // In the order the folder lists them, which is no order.
+                w.misnamed.sort();
+                return Ok(Scanned { files: w.out, oversized: w.oversized, misnamed: w.misnamed });
             }
             std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
         }
@@ -657,7 +766,12 @@ impl<T: Transport> SyncClient<T> {
         state: &SyncState,
         report: &mut SyncReport,
     ) -> Result<BTreeMap<String, LocalFile>> {
-        let (mut local, oversized) = self.scan(&state.stat)?;
+        let Scanned { files: mut local, oversized, misnamed } = self.scan(&state.stat)?;
+        // Left where they are and said not to sync: renaming one is all it
+        // takes to bring it in.
+        for path in misnamed {
+            report.errors.push((path, MISNAMED_ERROR.into()));
+        }
         for path in oversized {
             if let Some(base) = state.files.get(&path) {
                 local.insert(path.clone(), LocalFile { hash: base.clone(), stamp: (0, 0), cacheable: false });
@@ -676,7 +790,7 @@ impl<T: Transport> SyncClient<T> {
         let changed = local.iter().filter(|(path, f)| state.files.get(*path) != Some(&f.hash)).count();
         let deleted = state.files.keys().filter(|path| !local.contains_key(*path)).count();
         // Files that cannot be synced are still changes the server lacks.
-        let unsyncable = report.errors.len();
+        let unsyncable = report.errors.iter().filter(|(_, code)| code == "error-too-large").count();
         Ok(LocalStatus {
             tree: local.into_iter().map(|(path, f)| (path, f.hash)).collect(),
             pending: changed + deleted + unsyncable,
@@ -697,12 +811,29 @@ impl<T: Transport> SyncClient<T> {
         state: &mut SyncState,
         pass: &mut Pass,
     ) -> Result<bool> {
-        let bytes = self.transport.blob(path, hash)?;
-        match self.write_local(path, &bytes, expect)? {
+        // Straight to a temporary file next to the destination, hashed on
+        // the way: a large file is never held in memory.
+        let mut actual = String::new();
+        let written = self.write_local_with(path, expect, |file| {
+            let mut download =
+                Download { file, hasher: blake3::Hasher::new(), written: 0, limit: self.max_download };
+            self.transport.blob_to(path, hash, &mut download)?;
+            actual = download.hasher.finalize().to_hex().to_string();
+            Ok(())
+        });
+        let written = match written {
+            // More than a file can hold: this one is left out and said so,
+            // the rest of the pass goes on.
+            Err(e) if e.code == "error-too-large" => {
+                pass.report.errors.push((path.to_string(), e.code));
+                return Ok(false);
+            }
+            other => other?,
+        };
+        match written {
             Written::Done(stamp) => {
                 // Record what was actually written: a server sending other
                 // bytes than announced must not make them look synced.
-                let actual = content_hash(&bytes);
                 Self::record(pass, path, &actual, stamp);
                 state.files.insert(path.to_string(), hash.to_string());
                 Ok(true)
@@ -804,14 +935,22 @@ impl<T: Transport> SyncClient<T> {
         state: &mut SyncState,
         pass: &mut Pass,
     ) -> Result<()> {
+        // A name this client does not accept is not written, whatever the
+        // server says (an older server, or one that means harm, may send
+        // `D:x`, `NUL.md`, `../x`…). The file is left out and said not to
+        // sync; the rest of the pass goes on.
         // Paths this replica never syncs are not tracked either, or their
         // absence from the next scan would read as a local deletion.
         let mut changes: BTreeMap<String, Option<String>> = changes
             .into_iter()
-            .map(|(path, hash)| NotePath::parse(&path).map(|_| (path, hash)))
-            .collect::<Result<BTreeMap<_, _>>>()?
-            .into_iter()
-            .filter(|(path, _)| !is_ignored(path))
+            .filter(|(path, remote)| {
+                let valid = NotePath::parse(path).is_ok_and(|p| !p.is_root());
+                let known = pass.report.errors.iter().any(|(p, code)| p == path && code == MISNAMED_ERROR);
+                if !valid && remote.is_some() && !known {
+                    pass.report.errors.push((path.clone(), MISNAMED_ERROR.into()));
+                }
+                valid && !is_ignored(path)
+            })
             .collect();
 
         // A remote rename arrives as a delete and a put of the same content.

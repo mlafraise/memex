@@ -430,4 +430,80 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX webhooks_brain ON webhooks(brain_id);
     CREATE INDEX webhooks_owner ON webhooks(user_id);
     "#,
+    // 11 — what a confirmation link confirms; invitations sent by the server
+    r#"
+    -- A sign-up link carries the name, password and language typed with
+    -- it: opening it confirms exactly those, whoever signed up with the
+    -- same address before or after. The account itself holds no password
+    -- (an empty hash) until one of its links is opened. Links that only
+    -- confirm an address (a change of address, an account created from an
+    -- invitation) leave the three columns empty.
+    ALTER TABLE email_verifications ADD COLUMN name TEXT;
+    ALTER TABLE email_verifications ADD COLUMN password_hash TEXT;
+    ALTER TABLE email_verifications ADD COLUMN locale TEXT;
+    ALTER TABLE email_verifications ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+
+    -- The invitation an unconfirmed account was created from. Its grants
+    -- are handed out when the address is confirmed, not before.
+    ALTER TABLE users ADD COLUMN pending_invitation TEXT;
+
+    -- A second token of the invitation, known only to the mailbox the
+    -- server sent it to: its author is shown the other one. Coming with
+    -- this token proves that the person reads that address.
+    ALTER TABLE invitations ADD COLUMN mail_token_hash TEXT;
+    CREATE UNIQUE INDEX invitations_mail_token ON invitations(mail_token_hash)
+     WHERE mail_token_hash IS NOT NULL;
+    "#,
+    // 12 — brains the administrator role never opens
+    r#"
+    -- 1 for an account created while anyone could sign up (`registration`
+    -- was `open`), and for a brain created then or by such an account.
+    -- These people are strangers to whoever runs the instance: the
+    -- administrator role does not open their brains, and closing
+    -- registration afterwards does not change that. Never reset.
+    ALTER TABLE users ADD COLUMN joined_open INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE brains ADD COLUMN private_from_admins INTEGER NOT NULL DEFAULT 0;
+    -- What exists while registration is open was out of the role's reach
+    -- until now, and stays so.
+    UPDATE users SET joined_open = 1
+     WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'registration' AND value = 'open');
+    UPDATE brains SET private_from_admins = 1
+     WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'registration' AND value = 'open');
+    -- Decided by the database itself, so that no way of creating an
+    -- account or a brain can forget it.
+    CREATE TRIGGER users_joined_open AFTER INSERT ON users
+    WHEN EXISTS (SELECT 1 FROM settings WHERE key = 'registration' AND value = 'open')
+    BEGIN
+        UPDATE users SET joined_open = 1 WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER brains_private_from_admins AFTER INSERT ON brains
+    WHEN EXISTS (SELECT 1 FROM settings WHERE key = 'registration' AND value = 'open')
+      OR EXISTS (SELECT 1 FROM users WHERE id = NEW.created_by AND joined_open = 1)
+    BEGIN
+        UPDATE brains SET private_from_admins = 1 WHERE id = NEW.id;
+    END;
+    -- Remembers that registration was open at some point: what the audit
+    -- log says of other people's brains stays hidden from then on.
+    INSERT OR IGNORE INTO settings(key, value)
+    SELECT 'registration_was_open', 'true'
+     WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'registration' AND value = 'open');
+    CREATE TRIGGER registration_opened AFTER INSERT ON settings
+    WHEN NEW.key = 'registration' AND NEW.value = 'open'
+    BEGIN
+        -- Written so that it cannot conflict: inside a trigger, the
+        -- conflict clause of the statement that fired it would apply.
+        INSERT INTO settings(key, value)
+        SELECT 'registration_was_open', 'true'
+         WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'registration_was_open');
+    END;
+    CREATE TRIGGER registration_reopened AFTER UPDATE ON settings
+    WHEN NEW.key = 'registration' AND NEW.value = 'open'
+    BEGIN
+        -- Written so that it cannot conflict: inside a trigger, the
+        -- conflict clause of the statement that fired it would apply.
+        INSERT INTO settings(key, value)
+        SELECT 'registration_was_open', 'true'
+         WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'registration_was_open');
+    END;
+    "#,
 ];

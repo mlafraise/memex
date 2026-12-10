@@ -133,6 +133,40 @@ pub(crate) fn forbidden_or_missing(access: &Access, path: &NotePath) -> Error {
     }
 }
 
+/// Deletes the file at `stored`, a `/`-separated path below `root` that
+/// did not go through [`NotePath::parse`], then the folders this leaves
+/// empty. Nothing is touched unless every segment is an ordinary name and
+/// no folder on the way is a symbolic link; failures are ignored, the file
+/// is then simply left on disk.
+fn remove_stray_file(root: &std::path::Path, stored: &str) {
+    let mut full = root.to_path_buf();
+    let mut dirs = Vec::new();
+    for segment in stored.split('/') {
+        // One ordinary component for this platform: not `..`, not a
+        // drive, and holding no separator.
+        let mut parts = std::path::Path::new(segment).components();
+        let plain = matches!(parts.next(), Some(std::path::Component::Normal(name)) if name == segment)
+            && parts.next().is_none();
+        if !plain {
+            return;
+        }
+        dirs.push(full.clone());
+        full.push(segment);
+        if std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+    }
+    if std::fs::remove_file(&full).is_err() {
+        return;
+    }
+    // `remove_dir` refuses a folder that still holds something.
+    for dir in dirs.iter().skip(1).rev() {
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
+}
+
 impl Service {
     fn author(&self, p: &Principal) -> Author {
         let name = match &p.client {
@@ -324,8 +358,10 @@ impl Service {
             if !access.can_read(&f.path) {
                 continue;
             }
+            // A row whose path is not one any more is left out, not fatal.
+            let Some(path) = self.usable_path(&brain, &f.path) else { continue };
             // Make sure every ancestor is listed even if the folder is gone from disk.
-            let mut parent = NotePath::parse(&f.path)?.parent();
+            let mut parent = path.parent();
             while let Some(dir) = parent.filter(|d| !d.is_root()) {
                 out.entry(dir.as_str().to_string()).or_insert_with(|| dir_entry(dir.as_str()));
                 parent = dir.parent();
@@ -371,37 +407,52 @@ impl Service {
         self.store.get_file(&brain.id, path.as_str())?.ok_or_else(|| Error::not_found("file"))
     }
 
-    /// Past versions are only served for a path that still holds a file, or
-    /// to an owner of the path. Rights are attached to paths, so the history
-    /// of a path that was moved away or deleted could otherwise be read by
-    /// whoever can read that (now empty) location today.
-    fn can_read_past(&self, brain: &Brain, access: &Access, path: &NotePath) -> Result<bool> {
+    /// Where the past that `access` may read of `path` begins: versions
+    /// recorded after the returned sequence number, or `None` for nothing.
+    ///
+    /// Rights are attached to paths, not to files. A path that was emptied
+    /// (its file deleted or moved away) and later filled again holds
+    /// another file: whoever can read the location today was not
+    /// necessarily allowed to read what stood there before. So below the
+    /// owner level, only the current life of the file is served — what was
+    /// written since the path was last emptied — and nothing at all for a
+    /// path that holds no file. Creating a file at an old path therefore
+    /// unlocks nothing. An owner of the path reads all of it.
+    fn readable_past(&self, brain: &Brain, access: &Access, path: &NotePath) -> Result<Option<i64>> {
         if !access.can(path, Action::Read) {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(access.level(path.as_str()) >= Level::Owner
-            || self.store.get_file(&brain.id, path.as_str())?.is_some())
+        if access.level(path.as_str()) >= Level::Owner {
+            return Ok(Some(0));
+        }
+        if self.store.get_file(&brain.id, path.as_str())?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.store.last_delete_seq(&brain.id, path.as_str())?))
     }
 
     /// Changes of one file, most recent first.
     pub fn history(&self, p: &Principal, brain_id: &str, path: &str, limit: i64) -> Result<Vec<Change>> {
         let (brain, access) = self.open_brain(p, brain_id)?;
         let path = NotePath::parse(path)?;
-        if !self.can_read_past(&brain, &access, &path)? {
+        let Some(since) = self.readable_past(&brain, &access, &path)? else {
             return Err(Error::not_found("file"));
-        }
+        };
         // Whoever lists versions may ask for any of them next.
         self.store.mark_read(&brain.id, Some(path.as_str()))?;
         let changes = self.store.path_history(&brain.id, path.as_str(), limit.clamp(1, 500))?;
-        Ok(changes.into_iter().map(|c| redact_change(&access, c)).collect())
+        Ok(changes.into_iter().filter(|c| c.seq > since).map(|c| redact_change(&access, c)).collect())
     }
 
     /// Content of `path` as it was at change `seq`.
     pub fn read_version(&self, p: &Principal, brain_id: &str, path: &str, seq: i64) -> Result<Vec<u8>> {
         let (brain, access) = self.open_brain(p, brain_id)?;
         let path = NotePath::parse(path)?;
-        if !self.can_read_past(&brain, &access, &path)? {
+        let Some(since) = self.readable_past(&brain, &access, &path)? else {
             return Err(Error::not_found("file"));
+        };
+        if seq <= since {
+            return Err(Error::not_found("version"));
         }
         self.store.mark_read(&brain.id, Some(path.as_str()))?;
         let oid = self
@@ -424,14 +475,61 @@ impl Service {
                 return self.vault(&brain)?.read(&path);
             }
         }
-        if !self.can_read_past(&brain, &access, &path)? {
+        let Some(since) = self.readable_past(&brain, &access, &path)? else {
             return Err(Error::not_found("version"));
-        }
+        };
         let oid = self
             .store
-            .blob_for_hash(&brain.id, path.as_str(), hash)?
+            .blob_for_hash_after(&brain.id, path.as_str(), hash, since)?
             .ok_or_else(|| Error::not_found("version"))?;
         self.vault(&brain)?.read_version(&path, &oid)
+    }
+
+    /// What `access` may be told of `raw`, a slice of the log of `brain`,
+    /// in the same order.
+    ///
+    /// Besides the changes of paths it cannot read, a caller below the
+    /// owner level is not told about the earlier lives of a path (see
+    /// [`Service::readable_past`]): of a path emptied since, it gets
+    /// - nothing older than the latest deletion when a file stands there
+    ///   again: the entries of the new file are all a replica needs;
+    /// - the latest deletion alone when the path is empty, without the
+    ///   hash of what was deleted: a replica that held the file must learn
+    ///   that it is gone, and learns nothing else.
+    ///
+    /// A replica that reads the log from the start therefore ends with
+    /// exactly the files that exist, like one that followed it all along.
+    fn visible_changes(&self, brain: &Brain, access: &Access, raw: Vec<Change>) -> Result<Vec<Change>> {
+        let Some(first) = raw.iter().map(|c| c.seq).min() else { return Ok(raw) };
+        let mut deletes: Option<std::collections::HashMap<String, i64>> = None;
+        let mut current: Option<std::collections::HashSet<String>> = None;
+        let mut out = Vec::with_capacity(raw.len());
+        for mut change in raw {
+            if !access.can_read(&change.path) || self.usable_path(brain, &change.path).is_none() {
+                continue;
+            }
+            if access.level(&change.path) < Level::Owner {
+                if deletes.is_none() {
+                    deletes = Some(self.store.last_deletes_from(&brain.id, first)?);
+                }
+                let emptied = deletes.as_ref().and_then(|d| d.get(&change.path)).copied().unwrap_or(0);
+                if change.seq < emptied {
+                    continue;
+                }
+                if change.seq == emptied {
+                    if current.is_none() {
+                        let files = self.store.list_files(&brain.id)?;
+                        current = Some(files.into_iter().map(|f| f.path).collect());
+                    }
+                    if current.as_ref().is_some_and(|files| files.contains(&change.path)) {
+                        continue;
+                    }
+                    change.prev_hash = None;
+                }
+            }
+            out.push(redact_change(access, change));
+        }
+        Ok(out)
     }
 
     /// Latest changes the principal can see, most recent first.
@@ -440,12 +538,7 @@ impl Service {
         let limit = limit.clamp(1, 500);
         self.store.mark_read(&brain.id, None)?;
         let raw = self.store.recent_changes(&brain.id, (limit * 5) as i64)?;
-        Ok(raw
-            .into_iter()
-            .filter(|c| access.can_read(&c.path))
-            .take(limit)
-            .map(|c| redact_change(&access, c))
-            .collect())
+        Ok(self.visible_changes(&brain, &access, raw)?.into_iter().take(limit).collect())
     }
 
     /// Changes after `since` the principal can see, oldest first, plus the
@@ -465,9 +558,7 @@ impl Service {
         let raw = self.store.changes_since(&brain.id, since, limit)?;
         let cursor =
             if (raw.len() as i64) < limit { brain.seq } else { raw.last().map(|c| c.seq).unwrap_or(since) };
-        let visible =
-            raw.into_iter().filter(|c| access.can_read(&c.path)).map(|c| redact_change(&access, c)).collect();
-        Ok((visible, cursor.max(since)))
+        Ok((self.visible_changes(&brain, &access, raw)?, cursor.max(since)))
     }
 
     /// Notes that the caller was given the list of the brain's files with
@@ -784,7 +875,7 @@ impl Service {
         access: &Access,
         path: &NotePath,
     ) -> Result<Vec<FileMeta>> {
-        if !self.admin_reads_all(p) {
+        if !self.admin_reads(p, &brain.id) {
             for (granted, _) in self.store.user_grants(&brain.id, &p.user_id)? {
                 let granted = self.plain_path(&brain.id, granted)?;
                 if memex_core::path::is_prefix(path.as_str(), &granted)
@@ -836,11 +927,19 @@ impl Service {
             return Err(Error::not_found("file"));
         }
         let files = self.writable_subtree(p, &brain, &access, &path)?;
-        let ops = files
-            .iter()
-            .map(|f| Ok(FileOp::Delete { path: NotePath::parse(&f.path)? }))
-            .collect::<Result<Vec<_>>>()?;
+        // Rows whose path is not one any more cannot go through the vault:
+        // they are removed on their own, so that the folder holding them
+        // can be deleted like any other.
+        let mut ops = Vec::with_capacity(files.len());
+        let mut unusable = Vec::new();
+        for f in &files {
+            match self.usable_path(&brain, &f.path) {
+                Some(path) => ops.push(FileOp::Delete { path }),
+                None => unusable.push(f.path.as_str()),
+            }
+        }
         self.commit(p, &brain, ops, &format!("Delete folder {path}"))?;
+        self.forget_unusable(p, &brain, &unusable)?;
         vault.remove_empty_dir(&path)?;
         self.store.delete_grants_under(&brain.id, &self.stored_path(&brain.id, path.as_str())?)?;
         self.emit(Event::ScopeChanged { brain_id: brain.id.clone(), user_id: None });
@@ -890,9 +989,16 @@ impl Service {
         let files = self.writable_subtree(p, &brain, &access, &from)?;
         let mut ops = Vec::with_capacity(files.len() * 2);
         let mut moves = Vec::with_capacity(files.len());
+        // Rows whose path is not one any more stay where they are.
+        let mut left_behind = false;
         for f in &files {
-            let src = NotePath::parse(&f.path)?;
-            let dst = src.rebase(&from, &to).ok_or_else(|| Error::internal("path outside moved folder"))?;
+            let Some(src) = self.usable_path(&brain, &f.path) else {
+                left_behind = true;
+                continue;
+            };
+            // A destination that is not a valid path (too long, mostly)
+            // refuses the whole move here, before anything is written.
+            let dst = src.rebase(&from, &to)?.ok_or_else(|| Error::internal("path outside moved folder"))?;
             if access.level(dst.as_str()) < Level::Editor {
                 return Err(Error::forbidden());
             }
@@ -901,34 +1007,120 @@ impl Service {
             ops.push(FileOp::Delete { path: src });
             ops.push(FileOp::Put { path: dst, bytes });
         }
-        // Recreate the folder structure (including empty folders) at the destination.
-        let sub_dirs: Vec<NotePath> = vault
-            .scan()?
-            .into_iter()
-            .filter(|e| e.is_dir)
-            .filter_map(|e| NotePath::parse(&e.path).ok())
-            .filter(|d| d.starts_with(&from))
-            .collect();
-        self.commit_with(
+        // The folder structure (including empty folders) is recreated at
+        // the destination; it must fit there too.
+        let mut new_dirs = Vec::new();
+        for entry in vault.scan()?.into_iter().filter(|e| e.is_dir) {
+            let Ok(dir) = NotePath::parse(&entry.path) else { continue };
+            if let Some(dst) = dir.rebase(&from, &to)? {
+                new_dirs.push(dst);
+            }
+        }
+        // The rights of the folder are in place at the destination before
+        // anyone hears of the new paths: a listener of the changes below
+        // judges them against the grants it finds, and must not find the
+        // moved files under the rights the destination's parent gives.
+        // The grants of the source go once the files have left it.
+        let stored_from = self.stored_path(&brain.id, from.as_str())?;
+        let stored_to = self.stored_path(&brain.id, to.as_str())?;
+        let copied = self.store.copy_grants(&brain.id, &stored_from, &stored_to)?;
+        let committed = self.commit_with(
             p,
             &brain,
             ops,
             &format!("Move folder {from} to {to}"),
             &CommitOptions { moves, ..Default::default() },
-        )?;
+        );
+        if let Err(e) = committed {
+            // Nothing moved: the destination keeps no right of its own.
+            if let Err(undo) = self.store.undo_grants_copy(&copied) {
+                tracing::warn!("cannot undo the grants copied for a failed move in {}: {undo}", brain.slug);
+            }
+            return Err(e);
+        }
         vault.create_dir(&to)?;
-        for d in sub_dirs {
-            if let Some(dst) = d.rebase(&from, &to) {
-                vault.create_dir(&dst)?;
+        for dir in &new_dirs {
+            vault.create_dir(dir)?;
+        }
+        if left_behind {
+            // What could not be moved keeps the rights it had.
+            tracing::warn!("{}: a moved folder left files with unusable names behind", brain.slug);
+        } else {
+            vault.remove_empty_dir(&from)?;
+            self.store.rebase_grants(&brain.id, &stored_from, &stored_to)?;
+        }
+        self.emit(Event::ScopeChanged { brain_id: brain.id.clone(), user_id: None });
+        Ok(())
+    }
+
+    /// The path of a stored row, when it still is a valid one.
+    ///
+    /// The rules of [`NotePath::parse`] got stricter over time, and an old
+    /// version let a move build a path longer than the limit: a brain may
+    /// hold rows that no longer parse. One such row must not make every
+    /// listing of the brain fail, so callers skip it. It is reported once.
+    pub(crate) fn usable_path(&self, brain: &Brain, stored: &str) -> Option<NotePath> {
+        match NotePath::parse(stored) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                let mut seen = self.bad_paths.lock().unwrap_or_else(|p| p.into_inner());
+                // Bounded: past this, further rows are skipped in silence.
+                if seen.len() < 1024 && seen.insert((brain.id.clone(), stored.to_string())) {
+                    let shown: String = if self.is_encrypted(brain) {
+                        "(encrypted)".to_string()
+                    } else {
+                        stored.chars().take(120).collect()
+                    };
+                    tracing::warn!(
+                        "{}: ignoring a file whose path is not valid ({}): {shown}",
+                        brain.slug,
+                        e.message
+                    );
+                }
+                None
             }
         }
-        vault.remove_empty_dir(&from)?;
-        self.store.rebase_grants(
-            &brain.id,
-            &self.stored_path(&brain.id, from.as_str())?,
-            &self.stored_path(&brain.id, to.as_str())?,
-        )?;
-        self.emit(Event::ScopeChanged { brain_id: brain.id.clone(), user_id: None });
+    }
+
+    /// Removes files whose stored path is not a valid one any more (see
+    /// [`Service::usable_path`]) from the index, the log and the folder.
+    /// The vault only takes valid paths, so this goes around it: their
+    /// earlier versions stay in the history, unreachable. The caller holds
+    /// the write lock and has checked that `p` may delete them.
+    fn forget_unusable(&self, p: &Principal, brain: &Brain, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let _changed = self.links.changing();
+        let gone: Vec<NewChange> = paths
+            .iter()
+            .map(|path| NewChange {
+                path: path.to_string(),
+                op: ChangeOp::Delete,
+                hash: None,
+                size: 0,
+                blob_oid: None,
+                author_id: Some(p.user_id.clone()).filter(|id| !id.is_empty()),
+                author_name: p.user_name.clone(),
+                via: p.via.as_str().to_string(),
+                client: p.client.clone(),
+                commit_oid: None,
+                at: None,
+                moved_from: None,
+                moved_to: None,
+            })
+            .collect();
+        self.store.record_changes(&brain.id, &gone)?;
+        let root = self.brain_dir(brain);
+        let index = self.index(brain).ok();
+        for path in paths {
+            if let Some(index) = &index {
+                let _ = index.remove(path);
+            }
+            let _ = self.store.set_links(&brain.id, path, &[]);
+            let Ok(stored) = self.stored_path(&brain.id, path) else { continue };
+            remove_stray_file(&root, &stored);
+        }
         Ok(())
     }
 

@@ -48,6 +48,7 @@ fn mcp(state: &AppState) -> Router {
 /// Builds the whole application.
 pub fn app(state: AppState) -> Router {
     webhooks::start(&state);
+    let transport = state.clone();
     let extra = mcp(&state);
     let api = Router::new()
         .merge(routes::accounts::routes())
@@ -91,6 +92,43 @@ pub fn app(state: AppState) -> Router {
         // `DENY` on everything, except the pages an instance lets the
         // sites of `frame_ancestors` frame.
         .layer(axum::middleware::from_fn(routes::ui::frame_options))
+        .layer(axum::middleware::from_fn_with_state(transport, transport_headers))
+}
+
+/// Whether `path` is one whose answers depend on who asks: the API, the
+/// OAuth endpoints and the MCP endpoint.
+fn answers_are_personal(path: &str) -> bool {
+    ["/api/v1", "/oauth", "/mcp"]
+        .iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+/// Headers about how a response travels and where it may be kept.
+///
+/// - `Cache-Control: no-store` on what the API, the OAuth endpoints and
+///   the MCP endpoint answer, unless the handler chose its own: none of it
+///   belongs in a cache shared between people, whatever a proxy or CDN in
+///   front is set up to do with a response that says nothing.
+/// - `Strict-Transport-Security` on everything, when the instance is
+///   reached over HTTPS (see [`AppState::hsts`]). One year, this host
+///   only: other names under the same domain are not this server's to
+///   speak for, and preloading is a decision for whoever owns the domain.
+async fn transport_headers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let personal = answers_are_personal(req.uri().path());
+    let hsts = state.hsts(req.headers());
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    if personal && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if hsts {
+        headers.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    }
+    res
 }
 
 #[cfg(test)]

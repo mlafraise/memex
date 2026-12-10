@@ -390,3 +390,134 @@ async fn everyday_traffic_moves_no_counter() {
     assert!(res.status().is_success());
     assert_eq!(s.state.svc.store.epochs(), before);
 }
+
+/// One account cannot hold event streams without end: past the bound the
+/// newest is refused at the handshake, with a status a client backs off
+/// on, and the streams in place keep working.
+#[tokio::test]
+async fn event_streams_are_bounded_per_user() {
+    use crate::hub::MAX_SOCKETS_PER_USER;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    let s = server().await;
+    let admin = s.admin().await;
+    let b = s.brain(&admin, "Agence").await;
+    let (guest, _) = s.invite(&admin, "g@example.test", "member", json!([])).await;
+    let cookie = session_cookie_of(&s, &admin).await;
+    let token = cookie.split_once('=').unwrap().1.to_string();
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_SOCKETS_PER_USER {
+        held.push(ws_with(&s, &token).await);
+    }
+    let one_more = || async {
+        let mut req =
+            format!("{}/api/v1/events", s.url.replace("http://", "ws://")).into_client_request().unwrap();
+        req.headers_mut()
+            .insert("cookie", format!("{}={token}", crate::extract::SESSION_COOKIE).parse().unwrap());
+        tokio_tungstenite::connect_async(req).await
+    };
+    match one_more().await {
+        Err(WsError::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let body: Value = serde_json::from_slice(response.body().as_deref().unwrap_or_default()).unwrap();
+            assert_eq!(body["error"]["code"], "error-too-many-streams");
+        }
+        other => panic!("the stream over the bound was not refused: {:?}", other.map(|_| ())),
+    }
+    assert_eq!(s.state.events.len(), MAX_SOCKETS_PER_USER);
+
+    // Another account is not concerned, and the first streams still hear.
+    let (mut theirs, _) = ws_of(&s, &guest).await;
+    s.put(&admin, &b, "a.md", "1").await;
+    let mut first = held.remove(0);
+    let mut heard = false;
+    while let Some(ev) = next_event(&mut first).await {
+        heard |= ev["change"]["path"] == "a.md";
+    }
+    assert!(heard);
+    assert!(!closed(&mut theirs).await);
+
+    // A stream that ends frees its place.
+    first.close(None).await.unwrap();
+    drop(first);
+    let mut again = None;
+    for _ in 0..40 {
+        if let Ok((ws, _)) = one_more().await {
+            again = Some(ws);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(again.is_some(), "the place of a closed stream was not given back");
+}
+
+/// A connection lost without a goodbye stops answering pings: its stream
+/// is closed and its place given back, where it would otherwise be held
+/// until the network stack gives up on it, many minutes later.
+#[tokio::test]
+async fn a_stream_that_stops_answering_is_closed() {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use std::time::Duration;
+    let s = server().await;
+    let admin = s.admin().await;
+    let cookie = session_cookie_of(&s, &admin).await;
+    let admin_id = user_id(&s, &admin).await;
+
+    // The event stream with short delays: a ping every 100 ms, gone after
+    // 350 ms of silence.
+    let route = axum::routing::get(
+        |State(state): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade| async move {
+            let user = headers.get("x-test-user").unwrap().to_str().unwrap().to_string();
+            let seat = state.events.seat(&user).unwrap();
+            ws.on_upgrade(move |socket| {
+                crate::routes::events::stream_with(
+                    state,
+                    headers,
+                    seat,
+                    socket,
+                    Duration::from_millis(100),
+                    Duration::from_millis(350),
+                )
+            })
+        },
+    );
+    let url = serve_router(Router::new().route("/events", route).with_state(s.state.clone())).await;
+    let connect = || async {
+        let mut req = format!("{}/events", url.replace("http://", "ws://")).into_client_request().unwrap();
+        req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        req.headers_mut().insert("x-test-user", admin_id.parse().unwrap());
+        tokio_tungstenite::connect_async(req).await.unwrap().0
+    };
+
+    // Read from: every ping is answered, the stream stays.
+    let mut answering = connect().await;
+    // Never read from: the pings pile up unanswered, as on a dead line.
+    let silent = connect().await;
+    let reader = tokio::spawn(async move {
+        let mut frames = 0;
+        while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(1500), answering.next()).await
+        {
+            frames += 1;
+            if frames == 12 {
+                break;
+            }
+        }
+        (frames, answering)
+    });
+    let mut left = usize::MAX;
+    for _ in 0..40 {
+        left = s.state.events.len();
+        if left == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left, 1, "the silent stream kept its place");
+    // Twelve pings is well past the delay: the one that answers was kept.
+    let (frames, _answering) = reader.await.unwrap();
+    assert_eq!(frames, 12);
+    assert_eq!(s.state.events.len(), 1);
+    drop(silent);
+}

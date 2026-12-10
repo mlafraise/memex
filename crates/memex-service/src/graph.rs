@@ -51,13 +51,17 @@ impl Service {
     /// the readable notes themselves.
     fn readable_links(&self, p: &Principal, brain_id: &str) -> Result<ReadableLinks> {
         let (brain, access) = self.open_brain(p, brain_id)?;
-        let files = self.store.list_files(&brain.id)?;
-        // Resolve against every file so a link means the same thing for
-        // everyone; filtering happens afterwards.
+        let mut files = self.store.list_files(&brain.id)?;
+        // A link is resolved among the files the caller can read, as if the
+        // others did not exist. Resolving among all of them and filtering
+        // afterwards would let a hidden file show through: a link that
+        // should reach a readable note, and reaches nothing, says that
+        // something better placed exists where the caller cannot look.
+        files.retain(|f| access.can_read(&f.path));
         let resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
         let notes: Vec<String> = files
             .iter()
-            .filter(|f| f.path.to_ascii_lowercase().ends_with(".md") && access.can_read(&f.path))
+            .filter(|f| f.path.to_ascii_lowercase().ends_with(".md"))
             .map(|f| f.path.clone())
             .collect();
         let mut edges = Vec::new();
@@ -68,11 +72,10 @@ impl Service {
             }
             match resolver.resolve(&src, &target) {
                 Some(dst) if dst == src => {}
-                Some(dst) if access.can_read(&dst) => edges.push((src, dst)),
+                Some(dst) => edges.push((src, dst)),
                 // A link to a note the caller cannot read looks exactly like
-                // a link to nothing; otherwise links would reveal which
-                // hidden notes exist.
-                Some(_) | None => unresolved.push((src, target)),
+                // a link to nothing.
+                None => unresolved.push((src, target)),
             }
         }
         Ok((notes, edges, unresolved))

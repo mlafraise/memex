@@ -1,6 +1,7 @@
 //! E-mail through any SMTP server, with the `lettre` crate (rustls only).
 
 use crate::config::Fields;
+use crate::outgoing::Policy;
 use crate::{
     http, validate_address, AddressKind, Channel, FieldKind, FieldSpec, Message, NotifyError, ProviderSpec,
 };
@@ -22,12 +23,18 @@ pub const SPEC: ProviderSpec = ProviderSpec {
     label_key: "notify-provider-smtp",
     address: AddressKind::Email,
     fields: &[
-        FieldSpec::text("host", "notify-field-host", "smtp.example.org"),
-        FieldSpec::text("port", "notify-field-port", "587").optional().with_kind(FieldKind::Number),
+        FieldSpec::text("host", "notify-field-host", "smtp.example.org").destination(),
+        FieldSpec::text("port", "notify-field-port", "587")
+            .optional()
+            .with_kind(FieldKind::Number)
+            .destination(),
         FieldSpec::text("username", "notify-field-username", "").optional(),
         FieldSpec::secret("password", "notify-field-password").optional(),
         FieldSpec::text("from", "notify-field-from", "Memex <memex@example.org>"),
-        FieldSpec::text("encryption", "notify-field-encryption", "starttls").optional().one_of(ENCRYPTIONS),
+        FieldSpec::text("encryption", "notify-field-encryption", "starttls")
+            .optional()
+            .one_of(ENCRYPTIONS)
+            .destination(),
     ],
 };
 
@@ -38,7 +45,11 @@ struct Smtp {
 
 /// Builds the channel from its JSON configuration. No connection is opened
 /// before the first message.
-pub fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+///
+/// The address policy of the HTTP providers is not applied to the host: a
+/// relay on the server itself or on its network is an ordinary way to send
+/// mail, and what a relay answers is not handed back through the API.
+pub fn build(config: &Value, _policy: Policy) -> Result<Box<dyn Channel>, NotifyError> {
     let fields = Fields::new(&SPEC, config)?;
     let host = fields.require("host")?;
     let port = match fields.get("port") {
@@ -104,11 +115,17 @@ impl Channel for Smtp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::sample_message;
+    use crate::test_support::{sample_message, STRICT};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
+
+    /// The fake relay is on this machine and the policy is the strict one:
+    /// a relay on a private address is a destination SMTP keeps.
+    fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+        super::build(config, STRICT)
+    }
 
     /// What the fake server saw during one SMTP session.
     #[derive(Debug, Default)]

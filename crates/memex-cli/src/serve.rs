@@ -60,6 +60,7 @@ pub async fn run(config: Config) -> Result<()> {
             trusted_proxy: config.trusted_proxy,
             updater: updater.clone(),
             integrations: config.integrations()?,
+            notify_allow_private: config.notify_allow_private,
             ..Default::default()
         },
     );

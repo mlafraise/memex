@@ -86,11 +86,66 @@ pub fn check_url(raw: &str, policy: Policy) -> Result<Url, String> {
         _ => return Err("the URL has no host".into()),
     };
     if let Some(ip) = literal {
-        if !policy.allow_private && !(policy.is_public)(ip) {
-            return Err("the URL points to a private address".into());
-        }
+        literal_allowed(ip, policy)?;
     }
     Ok(url)
+}
+
+/// A client for one request to `url`, which went through [`check_url`].
+///
+/// The host is resolved here, once: every address it resolves to must
+/// pass the policy, and the client connects to the address that was
+/// checked and to nothing else. It follows no redirect and uses no
+/// ambient proxy. `Err` holds a short reason that says nothing of what
+/// the destination answered.
+pub async fn pinned_client(
+    url: &Url,
+    policy: Policy,
+    timeout: Duration,
+    user_agent: &str,
+) -> Result<reqwest::Client, String> {
+    let host = url.host_str().unwrap_or_default().to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(5))
+        // Never through an ambient proxy: the address is pinned on purpose.
+        .no_proxy()
+        .user_agent(user_agent);
+    match url.host() {
+        Some(url::Host::Domain(_)) => {
+            let lookup =
+                tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port)));
+            let addrs: Vec<_> = match lookup.await {
+                Ok(Ok(addrs)) => addrs.collect(),
+                _ => return Err("the host does not resolve".into()),
+            };
+            // One private address among them is enough to refuse: which one a
+            // later connection would pick is not ours to guess.
+            if addrs.is_empty() {
+                return Err("the host does not resolve".into());
+            }
+            if !policy.allow_private && !addrs.iter().all(|a| (policy.is_public)(a.ip())) {
+                return Err("the host resolves to a private address".into());
+            }
+            builder = builder.resolve(&host, addrs[0]);
+        }
+        // A literal address is checked again here, so that a caller that
+        // skipped `check_url` still cannot reach a private one.
+        Some(url::Host::Ipv4(ip)) => literal_allowed(IpAddr::V4(ip), policy)?,
+        Some(url::Host::Ipv6(ip)) => literal_allowed(IpAddr::V6(ip), policy)?,
+        None => return Err("the URL has no host".into()),
+    }
+    builder.build().map_err(|_| "no HTTP client".to_string())
+}
+
+fn literal_allowed(ip: IpAddr, policy: Policy) -> Result<(), String> {
+    if policy.allow_private || (policy.is_public)(ip) {
+        Ok(())
+    } else {
+        Err("the URL points to a private address".into())
+    }
 }
 
 /// Sends one delivery and returns the status of the response. `Err` holds
@@ -98,33 +153,7 @@ pub fn check_url(raw: &str, policy: Policy) -> Result<Url, String> {
 /// holds anything read from the response.
 pub async fn deliver(delivery: &Delivery<'_>, policy: Policy) -> Result<u16, String> {
     let url = check_url(delivery.url, policy)?;
-    let host = url.host_str().unwrap_or_default().to_string();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(TIMEOUT)
-        .connect_timeout(Duration::from_secs(5))
-        // Never through an ambient proxy: the address is pinned on purpose.
-        .no_proxy()
-        .user_agent("memex-webhook");
-    if matches!(url.host(), Some(url::Host::Domain(_))) {
-        let lookup =
-            tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port)));
-        let addrs: Vec<_> = match lookup.await {
-            Ok(Ok(addrs)) => addrs.collect(),
-            _ => return Err("the host does not resolve".into()),
-        };
-        // One private address among them is enough to refuse: which one a
-        // later connection would pick is not ours to guess.
-        if addrs.is_empty() {
-            return Err("the host does not resolve".into());
-        }
-        if !policy.allow_private && !addrs.iter().all(|a| (policy.is_public)(a.ip())) {
-            return Err("the host resolves to a private address".into());
-        }
-        builder = builder.resolve(&host, addrs[0]);
-    }
-    let http = builder.build().map_err(|_| "no HTTP client".to_string())?;
+    let http = pinned_client(&url, policy, TIMEOUT, "memex-webhook").await?;
     let sent = http
         .post(url)
         .header("content-type", "application/json")

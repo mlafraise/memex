@@ -1,5 +1,6 @@
 //! Test helpers: a local HTTP server that records what providers send.
 
+use crate::outgoing::Policy;
 use crate::{Event, Message};
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -8,6 +9,19 @@ use axum::response::Response;
 use axum::Router;
 use base64::Engine;
 use std::sync::{Arc, Mutex};
+
+/// Stands in for the caller's idea of a public address.
+fn public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local()),
+        std::net::IpAddr::V6(v6) => !v6.is_loopback(),
+    }
+}
+
+/// The default: public destinations over `https` only.
+pub(crate) const STRICT: Policy = Policy { allow_private: false, is_public: public };
+/// What an operator opts into; lets tests talk to a [`MockServer`].
+pub(crate) const OPEN: Policy = Policy { allow_private: true, is_public: public };
 
 /// One request received by a [`MockServer`].
 #[derive(Debug, Clone)]

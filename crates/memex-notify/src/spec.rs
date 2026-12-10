@@ -74,6 +74,10 @@ pub struct FieldSpec {
     /// Allowed values; empty when the field is free-form. The first one is
     /// the default.
     pub options: &'static [&'static str],
+    /// Whether the field decides where the channel connects, and so where
+    /// its secrets are sent (see `secrets_to_confirm`).
+    #[serde(skip)]
+    pub destination: bool,
 }
 
 impl FieldSpec {
@@ -87,6 +91,7 @@ impl FieldSpec {
             placeholder,
             kind: FieldKind::Text,
             options: &[],
+            destination: false,
         }
     }
 
@@ -100,10 +105,12 @@ impl FieldSpec {
             placeholder: "",
             kind: FieldKind::Password,
             options: &[],
+            destination: false,
         }
     }
 
-    /// An optional URL override, with its default as placeholder.
+    /// An optional URL override, with its default as placeholder. A URL is
+    /// where the channel connects.
     pub const fn url(name: &'static str, label_key: &'static str, placeholder: &'static str) -> Self {
         FieldSpec {
             name,
@@ -113,6 +120,7 @@ impl FieldSpec {
             placeholder,
             kind: FieldKind::Url,
             options: &[],
+            destination: true,
         }
     }
 
@@ -125,6 +133,12 @@ impl FieldSpec {
     /// Marks the field as mandatory.
     pub const fn required(mut self) -> Self {
         self.required = true;
+        self
+    }
+
+    /// Marks the field as one that decides where the channel connects.
+    pub const fn destination(mut self) -> Self {
+        self.destination = true;
         self
     }
 

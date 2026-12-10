@@ -50,8 +50,7 @@ fn close() {
 }
 
 fn valid_name(name: &str) -> bool {
-    let n = name.trim();
-    !n.is_empty() && !n.contains('/') && !n.contains('\\') && n != "." && n != ".."
+    paths::valid_name(name)
 }
 
 fn dir_label(dir: &str) -> String {

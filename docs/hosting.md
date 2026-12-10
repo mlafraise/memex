@@ -60,11 +60,18 @@ registration needs an e-mail channel (SMTP or Resend, see
 2. The answer is the same whether the address is new or already has an
    account. A new address gets a confirmation link; an address that has an
    account is told so by e-mail, and nothing changes.
-3. The link works once, for 24 hours. Until it is opened the account
-   cannot sign in. "Send the link again" is on the sign-in page; it is
-   limited to 3 messages an hour per address.
-4. Opening the link confirms the address. The person then signs in with
-   their password.
+3. The link works once, for 24 hours. Until it is used the account
+   cannot sign in. "Send the link again" is on the sign-in page. A mailbox
+   receives at most 3 confirmation messages an hour, sign-ups and "send
+   the link again" together.
+4. The link opens a page with one button, **Confirm my address**. Pressing
+   it confirms the address; merely opening the link (as mail filters do)
+   confirms nothing. The person then signs in with their password.
+
+A link confirms the name and password typed with it. If two people sign up
+with the same unconfirmed address, each sign-up has its own link and none
+replaces the other: the account takes the password that came with the link
+that is used first, and the other links stop working.
 
 Protections against abuse:
 
@@ -132,6 +139,12 @@ While `registration` is `open`:
   someone who is not already in the brain.
 - **A member invites guests only.** Member accounts come from the sign-up
   page, where the address is confirmed.
+- **An invited account confirms its address too.** Accepting an invitation
+  answers "check your inbox": the account can sign in, and receives the
+  folders of the invitation, once the link sent to its address was used.
+  Only a person who comes with the invitation the instance itself e-mailed
+  to them, and keeps that address, is signed in at once. Whether the
+  address typed already has an account is told to that address only.
 - **A new e-mail address must be confirmed** before it replaces the old
   one, with the same answer whether or not the address is taken.
 - **The address of a brain cannot be guessed.** A member's brain gets a
@@ -189,10 +202,10 @@ What administrators keep:
 
 What changes for them:
 
-- **Audit log.** Entries about brains, grants and shares made by other
-  people show the action, who did it and when, without the brain, the
-  folder or the person it was shared with. An administrator still reads
-  their own entries in full.
+- **Audit log.** Entries about brains, grants, shares and webhooks made
+  by other people show the action, who did it and when, without the
+  brain, the folder or the person it was shared with. An administrator
+  still reads their own entries in full.
 - **Invitations** made by other people are listed without the folders
   they open.
 - **Reset links.** An administrator cannot make a password-reset link for
@@ -202,12 +215,26 @@ What changes for them:
 - **Nothing is restored from the app.** The trash is a folder on the
   server, as before; taking a brain back out of it is done on the machine.
 
-The rule follows the setting, both ways and at once, with no migration:
-closing registration gives administrators every brain again, opening it
-takes that away. An administrator can therefore get access back by
-closing sign-ups; that change is written to the audit log
-(`settings.updated`, `registration=closed`). A consent given to an AI
-client follows the same rule at each request.
+Opening registration applies at once. **Closing it again gives nothing
+back.** Every account created while sign-ups were open, and every brain
+created then (or later by one of those accounts), is marked for good when
+it is created: the administrator role never opens it, and nothing in the
+application removes the mark. Those brains stay *not found* for
+administrators, and for an AI client connected with their account, after
+sign-ups are closed, and the audit log stays reduced. The same goes for
+their owners' accounts: an administrator cannot make a password-reset
+link or a login link for an account that holds such a brain. Brains that existed before sign-ups
+were first opened, made by accounts that existed then, are the
+administrators' to open again once sign-ups are closed. The change of
+setting is written to the audit log (`settings.updated`,
+`registration=closed`). An instance that is open when it is upgraded to
+this version has all its accounts and brains marked.
+
+What an administrator is shown of a brain the role does not open is its
+name and its owners, nothing of its content:
+`GET /api/v1/admin/brains` lists every brain of the instance that way
+(`private: true` on those the role does not open), which is enough to
+know what the instance hosts and whom to write to, and to delete a brain.
 
 ## Sharing with teammates
 
@@ -304,10 +331,10 @@ model.
   guarantee against an operator who tampers with the running server. The
   name of an encrypted brain, its members and the times of their changes
   remain visible to you.
-- On a closed instance, administrator accounts can open every brain in
-  the app. While sign-ups are open they cannot (see *Administrators on an
-  open instance*); that limits the app, not the two points above and
-  below.
+- On an instance that was never open, administrator accounts can open
+  every brain in the app. While sign-ups are open, and afterwards for what
+  came while they were, they cannot (see *Administrators on an open
+  instance*); that limits the app, not the two points above and below.
 - The database holds names, e-mail addresses, password hashes (Argon2id),
   rights, and the audit log (who did what, when, without note content).
 - The server log holds addresses of clients and errors, not note content.

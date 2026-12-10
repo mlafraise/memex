@@ -1,5 +1,6 @@
 //! Helpers shared by the HTTP providers.
 
+use crate::outgoing::{self, Policy};
 use crate::NotifyError;
 use std::time::Duration;
 
@@ -9,23 +10,35 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(15);
 /// How much of a provider's error answer is kept.
 const MAX_BODY_CHARS: usize = 500;
 
-/// An HTTP client with the timeout and conventions shared by all providers.
-/// Redirects are not followed: API endpoints do not redirect, and requests
-/// carry credentials.
-pub(crate) fn client() -> Result<reqwest::Client, NotifyError> {
-    reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("Memex/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| NotifyError::Transport(e.to_string()))
+/// Checks, without resolving anything, that `raw` is a URL this instance
+/// may send to: `https`, no credentials, no private literal address,
+/// unless the policy allows private destinations. `name` is the field the
+/// URL comes from.
+pub(crate) fn destination(name: &str, raw: &str, policy: Policy) -> Result<url::Url, NotifyError> {
+    outgoing::check_url(raw.trim(), policy).map_err(|e| NotifyError::Config(format!("`{name}`: {e}")))
 }
 
-/// Sends `request` and maps any non-2xx answer to [`NotifyError::Provider`].
-pub(crate) async fn execute(request: reqwest::RequestBuilder) -> Result<(), NotifyError> {
+/// Posts to `url` and maps any non-2xx answer to [`NotifyError::Provider`].
+///
+/// Every request goes through the same guard as outgoing webhooks: the
+/// host is resolved once, every address must pass `policy`, the
+/// connection is pinned to the checked address, and neither redirects nor
+/// an ambient proxy are followed. Requests carry credentials, and where
+/// they go is typed in by an administrator.
+pub(crate) async fn post(
+    url: &url::Url,
+    policy: Policy,
+    prepare: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<(), NotifyError> {
+    let user_agent = concat!("Memex/", env!("CARGO_PKG_VERSION"));
+    let client =
+        outgoing::pinned_client(url, policy, TIMEOUT, user_agent).await.map_err(NotifyError::Destination)?;
     // URLs can embed credentials (Telegram bot token, webhook URLs): they
     // must never end up in an error message.
-    let response = request.send().await.map_err(|e| NotifyError::Transport(e.without_url().to_string()))?;
+    let response = prepare(client.post(url.clone()))
+        .send()
+        .await
+        .map_err(|e| NotifyError::Transport(e.without_url().to_string()))?;
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -43,39 +56,55 @@ pub(crate) fn truncate(body: &str) -> String {
     }
 }
 
-/// Validates an `http(s)` URL and removes its trailing slash, so paths can be
-/// appended with `format!("{base}/path")`.
-pub(crate) fn base_url(raw: &str) -> Result<String, String> {
-    let url = checked_url(raw)?;
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("must not contain a query string or a fragment".into());
+/// Validates the base URL of an API and returns it without its trailing
+/// slash, so paths can be appended with `format!("{base}/path")`.
+pub(crate) fn base_url(name: &str, raw: &str, policy: Policy) -> Result<String, NotifyError> {
+    let url = destination(name, raw, policy)?;
+    if url.query().is_some() {
+        return Err(NotifyError::Config(format!("`{name}`: must not contain a query string")));
     }
     Ok(raw.trim().trim_end_matches('/').to_string())
-}
-
-/// Validates a complete `http(s)` URL.
-pub(crate) fn checked_url(raw: &str) -> Result<url::Url, String> {
-    let url = url::Url::parse(raw.trim()).map_err(|e| format!("not a valid URL ({e})"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("must start with http:// or https://".into());
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err("has no host".into());
-    }
-    Ok(url)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::test_support::{OPEN, STRICT};
+
     #[test]
     fn base_urls() {
-        assert_eq!(base_url(" https://api.example.org/ ").unwrap(), "https://api.example.org");
-        assert_eq!(base_url("http://127.0.0.1:8080/v1").unwrap(), "http://127.0.0.1:8080/v1");
-        assert!(base_url("ftp://example.org").is_err());
-        assert!(base_url("example.org").is_err());
-        assert!(base_url("https://example.org/?a=1").is_err());
+        assert_eq!(base_url("f", " https://api.example.org/ ", STRICT).unwrap(), "https://api.example.org");
+        assert_eq!(base_url("f", "http://127.0.0.1:8080/v1", OPEN).unwrap(), "http://127.0.0.1:8080/v1");
+        for bad in ["ftp://example.org", "example.org", "https://example.org/?a=1"] {
+            assert!(base_url("f", bad, OPEN).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn destinations_are_public_https_unless_the_operator_opted_out() {
+        for refused in [
+            "http://api.example.org",
+            "http://127.0.0.1:8080/v1",
+            "https://127.0.0.1/v1",
+            "https://10.0.0.1/",
+            "https://[::1]/",
+            "https://user:pw@api.example.org",
+        ] {
+            let error = base_url("api_base", refused, STRICT).unwrap_err();
+            assert!(matches!(&error, NotifyError::Config(why) if why.starts_with("`api_base`")), "{refused}");
+        }
+        assert!(base_url("api_base", "http://10.0.0.1:8080", OPEN).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_machine_is_refused_before_any_connection() {
+        let url = destination("url", "https://localhost:1/hook", STRICT).unwrap();
+        let error = post(&url, STRICT, |request| request).await.unwrap_err();
+        assert!(
+            matches!(&error, NotifyError::Destination(why) if why == "the host resolves to a private address"),
+            "{error:?}"
+        );
     }
 
     #[test]

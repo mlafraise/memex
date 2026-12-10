@@ -440,9 +440,14 @@ fn compact(
         tmp_pack.persist(&pack_path).map_err(|e| Error::internal(e.error))?;
         tmp_index.persist(&index_path).map_err(|e| Error::internal(e.error))?;
         #[cfg(unix)]
-        for path in [&pack_path, &index_path] {
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o444))?;
+            // Read-only, as git makes its packs, and readable by no one the
+            // history folder itself is closed to.
+            let folder = fs::metadata(&layout.packs)?.permissions().mode();
+            for path in [&pack_path, &index_path] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o444 & folder))?;
+            }
         }
         sync_dir(&layout.packs);
 

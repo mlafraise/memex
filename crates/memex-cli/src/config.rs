@@ -43,6 +43,13 @@ pub struct Config {
     /// network the server is on.
     #[serde(skip_serializing_if = "is_false")]
     pub webhooks_allow_private: bool,
+    /// Notification channels (webhook, Telegram, e-mail APIs…) may send
+    /// over plain `http` and to private addresses. For a destination on
+    /// the server's own network; with it, an administrator of the
+    /// instance can make the server call what only the server reaches.
+    /// SMTP relays are not concerned: they may always be private.
+    #[serde(skip_serializing_if = "is_false")]
+    pub notify_allow_private: bool,
     pub tls: TlsConfig,
     pub tunnel: TunnelConfig,
 }
@@ -120,6 +127,7 @@ impl Default for Config {
             frame_ancestors: Vec::new(),
             webhooks: false,
             webhooks_allow_private: false,
+            notify_allow_private: false,
             tls: TlsConfig::default(),
             tunnel: TunnelConfig::default(),
         }
@@ -179,7 +187,8 @@ mod tests {
         // Integration features are off, and a file that never mentioned
         // them is written back without them.
         assert_eq!(c.integrations().unwrap(), memex_api::Integrations::default());
-        for key in ["api_keys", "login_links", "frame_ancestors", "webhooks"] {
+        assert!(!c.notify_allow_private);
+        for key in ["api_keys", "login_links", "frame_ancestors", "webhooks", "notify_allow_private"] {
             assert!(!text.contains(key), "{text}");
         }
     }
@@ -196,6 +205,9 @@ mod tests {
         assert_eq!(on.frame_ancestors, ["https://app.example"]);
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        let private: Config = toml::from_str("notify_allow_private = true\n").unwrap();
+        assert!(private.notify_allow_private && !private.webhooks_allow_private);
+        assert!(toml::to_string_pretty(&private).unwrap().contains("notify_allow_private = true"));
         let bad: Config = toml::from_str("frame_ancestors = [\"*\"]\n").unwrap();
         assert!(bad.integrations().is_err());
         let bad: Config = toml::from_str("frame_ancestors = [\"http://app.example\"]\n").unwrap();

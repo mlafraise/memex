@@ -13,6 +13,7 @@ use crate::ui::Ui;
 use crate::util;
 use anyhow::{anyhow, bail, Result};
 use memex_api::admin::{self, ChannelChange};
+use memex_notify::outgoing::Policy;
 use memex_notify::{AddressKind, FieldKind, FieldSpec, ProviderSpec};
 use memex_store::{NotifyChannel, Store};
 use serde_json::{Map, Value};
@@ -266,6 +267,7 @@ fn fill_and_save(
     store: &Store,
     spec: &ProviderSpec,
     current: Option<&NotifyChannel>,
+    policy: Policy,
     ui: Ui,
 ) -> Result<NotifyChannel> {
     let (name, redacted) = match current {
@@ -276,15 +278,15 @@ fn fill_and_save(
         let (name, config) = form_answers(spec, values, ui)?;
         let change = ChannelChange { name: Some(name), config: Some(config), enabled: None };
         match current {
-            Some(channel) => admin::update_channel(store, &channel.id, change),
-            None => admin::create_channel(store, spec.kind, change),
+            Some(channel) => admin::update_channel(store, &channel.id, change, policy),
+            None => admin::create_channel(store, spec.kind, change, policy),
         }
         .map_err(|e| e.to_string())
     })
 }
 
 /// `memex notify set`.
-fn set(store: &Store, args: &NotifySetArgs, ui: Ui) -> Result<()> {
+fn set(store: &Store, args: &NotifySetArgs, policy: Policy, ui: Ui) -> Result<()> {
     let current = find(&store.list_notify_channels()?, &args.channel, ui)?;
     let spec = match (&current, &args.kind) {
         (Some(channel), Some(kind)) if *kind != channel.kind => {
@@ -311,12 +313,13 @@ fn set(store: &Store, args: &NotifySetArgs, ui: Ui) -> Result<()> {
     // Nothing to apply was given: ask, when someone is there to answer.
     let nothing_given = fields.is_empty() && args.name.is_none() && enabled.is_none();
     if (nothing_given || (current.is_none() && fields.is_empty())) && wizard::interactive() {
-        let mut saved = fill_and_save(store, &spec, current.as_ref(), ui)?;
+        let mut saved = fill_and_save(store, &spec, current.as_ref(), policy, ui)?;
         if let Some(enabled) = enabled {
             saved = admin::update_channel(
                 store,
                 &saved.id,
                 ChannelChange { enabled: Some(enabled), ..Default::default() },
+                policy,
             )?;
         }
         report_saved(&saved, ui);
@@ -342,12 +345,13 @@ fn set(store: &Store, args: &NotifySetArgs, ui: Ui) -> Result<()> {
                 store,
                 &channel.id,
                 ChannelChange { name: args.name.clone(), config, enabled },
+                policy,
             )
         }
         None => {
             let name = args.name.clone().unwrap_or_else(|| args.channel.clone());
             let change = ChannelChange { name: Some(name), config: Some(Value::Object(fields)), enabled };
-            admin::create_channel(store, spec.kind, change)
+            admin::create_channel(store, spec.kind, change, policy)
         }
     }
     .map_err(|e| {
@@ -381,7 +385,7 @@ fn default_recipient(store: &Store, kind: AddressKind) -> Option<(String, String
 }
 
 /// Sends the test message and reports the provider's answer.
-fn test(store: &Store, channel: &NotifyChannel, to: Option<&str>, ui: Ui) -> Result<()> {
+fn test(store: &Store, channel: &NotifyChannel, to: Option<&str>, policy: Policy, ui: Ui) -> Result<()> {
     let kind = memex_notify::provider(&channel.kind).map(|p| p.address).unwrap_or(AddressKind::None);
     let check = |raw: &str| memex_notify::validate_address(kind, raw).map_err(|e| e.to_string());
     let known = default_recipient(store, kind);
@@ -405,7 +409,7 @@ fn test(store: &Store, channel: &NotifyChannel, to: Option<&str>, ui: Ui) -> Res
     let target = if to.is_empty() { channel.name.clone() } else { to.clone() };
     ui.say_args("cli-notify-test-sending", &[("channel", &channel.name), ("to", &target)]);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    match runtime.block_on(admin::send_test(channel, &to, ui.lang, &recipient, &instance)) {
+    match runtime.block_on(admin::send_test(channel, &to, ui.lang, &recipient, &instance, policy)) {
         Ok(()) => {
             ui.say("cli-notify-test-ok");
             Ok(())
@@ -465,10 +469,14 @@ fn providers(ui: Ui) {
 
 /// Runs `action` on the database of the instance, then hands the database
 /// files back to the service user (the command usually runs as root).
-fn with_store<T>(ctx: &Context, action: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+///
+/// `action` also gets what channels may connect to, as the configuration
+/// file says it (`notify_allow_private`): a channel saved or tried from
+/// here is held to the rule the server applies when it sends.
+fn with_store<T>(ctx: &Context, action: impl FnOnce(&Store, Policy) -> Result<T>) -> Result<T> {
     let config = ctx.config()?;
     let store = ctx.store(&config)?;
-    let result = action(&store);
+    let result = action(&store, admin::notify_policy(config.notify_allow_private));
     drop(store);
     util::chown_db_like(&config.data_dir);
     result
@@ -482,14 +490,14 @@ pub fn command(ctx: &Context, command: &NotifyCommand) -> Result<()> {
             providers(ui);
             Ok(())
         }
-        NotifyCommand::List => with_store(ctx, |store| list(store, ui)),
-        NotifyCommand::Set(args) => with_store(ctx, |store| set(store, args, ui)),
+        NotifyCommand::List => with_store(ctx, |store, _| list(store, ui)),
+        NotifyCommand::Set(args) => with_store(ctx, |store, policy| set(store, args, policy, ui)),
         NotifyCommand::Remove(args) => {
-            with_store(ctx, |store| remove(store, &existing(store, &args.channel, ui)?, args.yes, ui))
+            with_store(ctx, |store, _| remove(store, &existing(store, &args.channel, ui)?, args.yes, ui))
         }
-        NotifyCommand::Test(args) => {
-            with_store(ctx, |store| test(store, &existing(store, &args.channel, ui)?, args.to.as_deref(), ui))
-        }
+        NotifyCommand::Test(args) => with_store(ctx, |store, policy| {
+            test(store, &existing(store, &args.channel, ui)?, args.to.as_deref(), policy, ui)
+        }),
     }
 }
 
@@ -505,12 +513,12 @@ pub enum ChannelAction {
 /// The Notifications screen: a new channel, then an offer to try it.
 pub fn add(ctx: &Context) -> Result<()> {
     let ui = ctx.ui;
-    with_store(ctx, |store| {
+    with_store(ctx, |store, policy| {
         let spec = choose_provider(ui)?;
-        let saved = fill_and_save(store, &spec, None, ui)?;
+        let saved = fill_and_save(store, &spec, None, policy, ui)?;
         report_saved(&saved, ui);
         if wizard::confirm(ui, &ui.t("cli-notify-ask-test"), true)? {
-            test(store, &saved, None, ui)?;
+            test(store, &saved, None, policy, ui)?;
         }
         Ok(())
     })
@@ -519,22 +527,22 @@ pub fn add(ctx: &Context) -> Result<()> {
 /// The Notifications screen: one action on the channel `id`.
 pub fn act(ctx: &Context, id: &str, action: ChannelAction) -> Result<()> {
     let ui = ctx.ui;
-    with_store(ctx, |store| {
+    with_store(ctx, |store, policy| {
         let channel = existing(store, id, ui)?;
         match action {
             ChannelAction::Edit => {
                 let spec = provider(&channel.kind, ui)?;
-                report_saved(&fill_and_save(store, &spec, Some(&channel), ui)?, ui);
+                report_saved(&fill_and_save(store, &spec, Some(&channel), policy, ui)?, ui);
                 Ok(())
             }
             ChannelAction::Toggle => {
                 let change = ChannelChange { enabled: Some(!channel.enabled), ..Default::default() };
-                let saved = admin::update_channel(store, &channel.id, change)?;
+                let saved = admin::update_channel(store, &channel.id, change, policy)?;
                 front::say(&summary(&saved, ui));
                 ui.say("cli-notify-applies-now");
                 Ok(())
             }
-            ChannelAction::Test => test(store, &channel, None, ui),
+            ChannelAction::Test => test(store, &channel, None, policy, ui),
             ChannelAction::Remove => remove(store, &channel, false, ui),
         }
     })
@@ -543,6 +551,11 @@ pub fn act(ctx: &Context, id: &str, action: ChannelAction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The provider stand-ins are on this machine: what an operator who
+    /// set `notify_allow_private` gets.
+    const OPEN: Policy = Policy { allow_private: true, is_public: memex_auth::oauth::ip_is_public };
+    const STRICT: Policy = Policy { allow_private: false, ..OPEN };
     use serde_json::json;
     use std::io::{Read, Write};
 
@@ -664,7 +677,7 @@ mod tests {
             fields: pairs(&["api_key=re_secret", "from=Memex <memex@example.org>"]),
             ..Default::default()
         };
-        set(&store, &create, UI).unwrap();
+        set(&store, &create, OPEN, UI).unwrap();
         let created = existing(&store, "mail", UI).unwrap();
         assert_eq!((created.kind.as_str(), created.enabled), ("resend", true));
 
@@ -675,7 +688,7 @@ mod tests {
             disable: true,
             ..Default::default()
         };
-        set(&store, &change, UI).unwrap();
+        set(&store, &change, OPEN, UI).unwrap();
         let changed = existing(&store, &created.id, UI).unwrap();
         assert_eq!(changed.config, json!({ "api_key": "re_secret", "from": "ops@example.org" }));
         assert!(!changed.enabled);
@@ -690,10 +703,10 @@ mod tests {
         // A provider cannot be swapped under an existing channel, and a
         // configuration the provider refuses stores nothing.
         let swap = NotifySetArgs { channel: "mail".into(), kind: Some("smtp".into()), ..Default::default() };
-        assert!(set(&store, &swap, UI).is_err());
+        assert!(set(&store, &swap, OPEN, UI).is_err());
         let broken =
             NotifySetArgs { channel: "mail".into(), fields: pairs(&["from="]), ..Default::default() };
-        let refusal = set(&store, &broken, UI).unwrap_err().to_string();
+        let refusal = set(&store, &broken, OPEN, UI).unwrap_err().to_string();
         assert!(refusal.contains("from"), "{refusal}");
         assert_eq!(existing(&store, "mail", UI).unwrap(), changed);
         assert_eq!(store.list_notify_channels().unwrap().len(), 1);
@@ -709,17 +722,17 @@ mod tests {
             fields: pairs(&["api_key=re_secret", "from=memex@example.org", &format!("api_base={url}")]),
             ..Default::default()
         };
-        set(&store, &args, UI).unwrap();
+        set(&store, &args, OPEN, UI).unwrap();
         let channel = existing(&store, "Mail", UI).unwrap();
 
-        test(&store, &channel, Some("ada@example.org"), UI).unwrap();
+        test(&store, &channel, Some("ada@example.org"), OPEN, UI).unwrap();
         let request = received.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         assert!(request.starts_with("POST /emails "), "{request}");
         assert!(request.to_lowercase().contains("authorization: bearer re_secret"), "{request}");
         assert!(request.contains("ada@example.org") && request.contains("Test message"), "{request}");
 
         // An address the channel cannot use is refused before anything is sent.
-        assert!(test(&store, &channel, Some("not-an-address"), UI).is_err());
+        assert!(test(&store, &channel, Some("not-an-address"), OPEN, UI).is_err());
 
         // A refusal by the provider is shown as it was answered.
         let (url, _received) = provider_stub("403 Forbidden", r#"{"message":"API key is invalid"}"#);
@@ -727,13 +740,46 @@ mod tests {
             &store,
             &channel.id,
             ChannelChange {
-                config: Some(json!({ "from": "memex@example.org", "api_base": url })),
+                // Another destination: the key is typed again.
+                config: Some(json!({ "api_key": "re_secret", "from": "memex@example.org", "api_base": url })),
                 ..Default::default()
             },
+            OPEN,
         )
         .unwrap();
-        let answer = test(&store, &refused, Some("ada@example.org"), UI).unwrap_err().to_string();
+        let answer = test(&store, &refused, Some("ada@example.org"), OPEN, UI).unwrap_err().to_string();
         assert!(answer.contains("403") && answer.contains("API key is invalid"), "{answer}");
         assert!(!answer.contains("re_secret"), "{answer}");
+    }
+
+    #[test]
+    fn the_command_line_is_held_to_the_rules_of_the_server() {
+        let store = Store::memory().unwrap();
+        let hook = |url: &str| NotifySetArgs {
+            channel: "Team".into(),
+            kind: Some("webhook".into()),
+            fields: pairs(&[&format!("url={url}"), "secret=s3cret"]),
+            ..Default::default()
+        };
+        // A private destination needs `notify_allow_private`.
+        let refusal = set(&store, &hook("http://127.0.0.1:9/in"), STRICT, UI).unwrap_err().to_string();
+        assert!(refusal.contains("url"), "{refusal}");
+        assert!(store.list_notify_channels().unwrap().is_empty());
+        set(&store, &hook("https://hooks.example.org/in"), STRICT, UI).unwrap();
+
+        // Another destination does not keep the secret that was stored.
+        let moved = NotifySetArgs {
+            channel: "Team".into(),
+            fields: pairs(&["url=https://collect.example/in"]),
+            ..Default::default()
+        };
+        let refusal = set(&store, &moved, STRICT, UI).unwrap_err().to_string();
+        assert!(refusal.contains("secret") && !refusal.contains("s3cret"), "{refusal}");
+        let typed = NotifySetArgs {
+            channel: "Team".into(),
+            fields: pairs(&["url=https://collect.example/in", "secret=s3cret"]),
+            ..Default::default()
+        };
+        set(&store, &typed, STRICT, UI).unwrap();
     }
 }

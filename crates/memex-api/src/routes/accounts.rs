@@ -11,7 +11,7 @@ use axum::http::{header::SET_COOKIE, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use memex_auth::accounts::{self, NewInvitation, SignUp};
+use memex_auth::accounts::{self, Accepted, NewInvitation, SignUp};
 use memex_auth::apikeys;
 use memex_auth::keys::{self, ResetKeys};
 use memex_core::{Error, Level, NotePath, Role, User};
@@ -19,7 +19,7 @@ use memex_notify::{AddressKind, Event};
 use memex_store::InvitationGrant;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -201,6 +201,11 @@ async fn logout(
     if let Some(session) = caller.0.and_then(|c| c.session) {
         state.run(move |svc| accounts::logout(&svc.store, &session)).await?;
     }
+    // Another site must not be able to sign a visitor out: the cookie is
+    // only cleared for a request the application itself made.
+    if !crate::extract::csrf_safe(&state, &headers) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     Ok(([(SET_COOKIE, session_cookie(&state, &headers, ""))], StatusCode::NO_CONTENT).into_response())
 }
 
@@ -260,15 +265,27 @@ async fn register(
     if !(hosting.terms_url.is_empty() && hosting.privacy_url.is_empty()) && !b.accept_terms {
         return Err(ApiError(Error::invalid("error-terms-required", "the terms must be accepted")));
     }
+    // Each sign-up writes to the address it names: a mailbox gets no more
+    // of these than of "send the link again", whoever asks.
+    if !state.verify_limiter.check(&b.email.trim().to_lowercase()) {
+        return Err(rate_limited());
+    }
     let locale = locale_of(&headers, b.locale.as_deref());
     let outcome = state
         .run(move |svc| {
             accounts::register(&svc.store, &b.email, &b.name, &b.password, &locale, hosting.max_accounts)
         })
         .await?;
-    let base = state.base_url(&headers);
+    tell_the_address(&state, &headers, outcome);
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Writes to the address of a sign-up what the answer does not say: the
+/// link to confirm it, or that it already has an account. Sent in the
+/// background so timing does not reveal which case it was.
+fn tell_the_address(state: &AppState, headers: &HeaderMap, outcome: SignUp) {
+    let base = state.base_url(headers);
     let state = state.clone();
-    // Sent in the background so timing does not reveal which case it was.
     tokio::spawn(async move {
         match outcome {
             SignUp::Pending { user, token } => {
@@ -281,7 +298,6 @@ async fn register(
             SignUp::Exists { .. } => {}
         }
     });
-    Ok(StatusCode::ACCEPTED)
 }
 
 /// Sends the link that confirms `email` for `user`.
@@ -324,13 +340,76 @@ async fn resend_verification(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Opening the link: the address is confirmed. Nobody is signed in by it;
-/// the password typed at sign-up is still needed.
+/// The button of the page a confirmation link leads to: the address is
+/// confirmed. Nobody is signed in by it; the password typed with the link
+/// is still needed. A `POST`, so that a program that merely follows the
+/// links of a message confirms nothing.
 async fn verify_email(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<Json<Value>> {
-    let user = state.run(move |svc| accounts::confirm_email(&svc.store, &token)).await?;
+    let confirmed = state.run(move |svc| accounts::confirm_email(&svc.store, &token)).await?;
+    let user = confirmed.user;
     // Folders shared with this address while it had no account are now theirs.
     state.tell_people_around(&user.id).await;
+    if let Some(previous) = confirmed.previous_email {
+        tell_previous_address(&state, &user, previous, Event::EmailChanged, None);
+    }
     Ok(Json(json!({ "email": user.email })))
+}
+
+/// Tells the address an account has, or had, that it is being replaced by
+/// `address`: whoever took the account over cannot move it away in
+/// silence. Skipped quietly where no channel sends e-mail.
+fn tell_previous_address(
+    state: &AppState,
+    user: &User,
+    previous: String,
+    event: Event,
+    new_address_and_url: Option<(&str, String)>,
+) {
+    let (address, url) = match new_address_and_url {
+        Some((address, url)) => (address.to_string(), url),
+        None => (user.email.clone(), String::new()),
+    };
+    let p = params(&[("recipient", &user.name), ("address", &address), ("url", &url)]);
+    let (state, locale) = (state.clone(), user.locale.clone());
+    tokio::spawn(async move {
+        state.notify_email(&previous, event, &locale, p).await;
+    });
+}
+
+/// One request that proves itself with the current password of the
+/// account, counted until its outcome is known.
+struct PasswordCheck {
+    key: String,
+    taken: Instant,
+}
+
+impl PasswordCheck {
+    /// Counts a request that re-confirms the password of a signed-in
+    /// account. A session must not be a place to guess the password from:
+    /// wrong passwords are counted per account with the budget of failed
+    /// sign-ins, and once it is spent the answer is 429 and the session
+    /// that asked is closed.
+    async fn begin(state: &AppState, headers: &HeaderMap, caller: &Caller) -> Result<Self, Response> {
+        let limits = admin::login_limits(&state.svc.store);
+        let window = Duration::from_secs(limits.window_minutes as u64 * 60);
+        let key = format!("password:{}", caller.user.id);
+        if let Some(taken) = state.login_limiter.take(&key, limits.account_attempts as usize, window) {
+            return Ok(PasswordCheck { key, taken });
+        }
+        if let Some(session) = caller.session.clone() {
+            // Best effort: the answer is a refusal either way.
+            let _ = state.run(move |svc| accounts::logout(&svc.store, &session)).await;
+        }
+        Err(([(SET_COOKIE, session_cookie(state, headers, ""))], rate_limited()).into_response())
+    }
+
+    /// Keeps the attempt counted when the password was wrong, and gives
+    /// it back otherwise.
+    fn settle<T>(self, state: &AppState, outcome: &ApiResult<T>) {
+        if !matches!(outcome, Err(e) if e.0.code == "error-credentials") {
+            state.login_limiter.give_back(&self.key, self.taken);
+        }
+    }
 }
 
 async fn me(State(state): State<AppState>, caller: Caller) -> ApiResult<Json<Value>> {
@@ -389,18 +468,24 @@ struct RecoveryKeyBody {
 /// from the moment the person confirms having saved it.
 async fn create_recovery_key(
     State(state): State<AppState>,
+    headers: HeaderMap,
     caller: Caller,
     Json(b): Json<RecoveryKeyBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let caller = caller.first_party()?;
-    let key = state
+    let check = match PasswordCheck::begin(&state, &headers, &caller).await {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
+    };
+    let outcome = state
         .run(move |svc| {
             accounts::check_password(&svc.store, &caller.user, &b.password)?;
             let handle = caller.principal.keys.as_ref().ok_or_else(Error::brain_locked)?;
             keys::create_recovery_key(&svc.store, &caller.user, handle)
         })
-        .await?;
-    Ok(Json(json!({ "recovery_key": key })))
+        .await;
+    check.settle(&state, &outcome);
+    Ok(Json(json!({ "recovery_key": outcome? })).into_response())
 }
 
 async fn confirm_recovery_key(State(state): State<AppState>, caller: Caller) -> ApiResult<StatusCode> {
@@ -434,9 +519,19 @@ async fn update_me(
     headers: HeaderMap,
     caller: Caller,
     Json(b): Json<ProfileBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let caller = caller.first_party()?;
-    let (user, pending) = state
+    let previous = caller.user.email.clone();
+    // Only a change of address is confirmed with the password.
+    let changes_address = b.email.as_deref().is_some_and(|e| e.trim().to_lowercase() != previous);
+    let check = match changes_address {
+        true => match PasswordCheck::begin(&state, &headers, &caller).await {
+            Ok(check) => Some(check),
+            Err(refusal) => return Ok(refusal),
+        },
+        false => None,
+    };
+    let outcome = state
         .run(move |svc| {
             let u = &caller.user;
             let locale = b.locale.as_deref().map(memex_i18n::normalize).unwrap_or(&u.locale).to_string();
@@ -463,17 +558,27 @@ async fn update_me(
                 }
             }
         })
-        .await?;
+        .await;
+    if let Some(check) = check {
+        check.settle(&state, &outcome);
+    }
+    let (user, pending) = outcome?;
     let mut body = json!({ "user": user });
+    let base = state.base_url(&headers);
     if let Some((email, token)) = pending {
         body["pending_email"] = json!(email);
+        // The address the account still has learns of the request, whether
+        // or not a link left: its owner may not be the one who asked.
+        let login = format!("{base}/login");
+        tell_previous_address(&state, &user, previous, Event::EmailChangeRequested, Some((&email, login)));
         if let Some(token) = token {
-            let base = state.base_url(&headers);
             let (state, user) = (state.clone(), user.clone());
             tokio::spawn(async move { send_verification(&state, &base, &user, &email, &token).await });
         }
+    } else if user.email != previous {
+        tell_previous_address(&state, &user, previous, Event::EmailChanged, None);
     }
-    Ok(Json(body))
+    Ok(Json(body).into_response())
 }
 
 #[derive(Deserialize)]
@@ -490,7 +595,11 @@ async fn delete_me(
     Json(b): Json<DeleteAccountBody>,
 ) -> ApiResult<Response> {
     let caller = caller.first_party()?;
-    let around = state
+    let check = match PasswordCheck::begin(&state, &headers, &caller).await {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
+    };
+    let outcome = state
         .run(move |svc| {
             accounts::check_own_account_deletion(&svc.store, &caller.user, &b.password)?;
             // Asked while the account still holds its grants.
@@ -500,7 +609,9 @@ async fn delete_me(
             accounts::remove_own_account(&svc.store, &caller.user)?;
             Ok(around)
         })
-        .await?;
+        .await;
+    check.settle(&state, &outcome);
+    let around = outcome?;
     // Other people's lists of members and rights changed.
     state.svc.emit(memex_service::Event::brains_changed_for(around));
     Ok(([(SET_COOKIE, session_cookie(&state, &headers, ""))], StatusCode::NO_CONTENT).into_response())
@@ -519,16 +630,21 @@ async fn change_password(
     Json(b): Json<PasswordBody>,
 ) -> ApiResult<Response> {
     let caller = caller.first_party()?;
+    let check = match PasswordCheck::begin(&state, &headers, &caller).await {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
+    };
     let ua = user_agent(&headers);
     let user = caller.user.clone();
-    let token = state
+    let outcome = state
         .run(move |svc| {
             accounts::change_password(&svc.store, &caller.user, &b.current, &b.new)?;
             // Every session was closed; keep this device signed in.
             accounts::open_session_with_password(&svc.store, &caller.user, &b.new, &ua)
         })
-        .await?;
-    Ok(signed_in(&state, &headers, &user, &token, false))
+        .await;
+    check.settle(&state, &outcome);
+    Ok(signed_in(&state, &headers, &user, &outcome?, false))
 }
 
 async fn list_authorizations(State(state): State<AppState>, caller: Caller) -> ApiResult<Json<Value>> {
@@ -681,6 +797,16 @@ struct AcceptBody {
     locale: Option<String>,
 }
 
+/// Creates the account of an invited person.
+///
+/// Where registration is closed the account is signed in at once, and an
+/// address that already has an account is told so (409). Where anyone can
+/// sign up, the address typed must first be confirmed with a link sent to
+/// it: the answer is then 202 with `pending_email`, the same whether the
+/// address is new, waits for a link or already has an account, and only
+/// the address itself is told which. The one exception is the person who
+/// comes with the link the server sent to the address of the invitation
+/// and keeps that address: the link is the proof.
 async fn accept_invitation(
     State(state): State<AppState>,
     peer: Peer,
@@ -693,7 +819,13 @@ async fn accept_invitation(
     }
     let locale = locale_of(&headers, b.locale.as_deref());
     let ua = user_agent(&headers);
-    let (user, session) = state
+    let typed = b.email.trim().to_lowercase();
+    // Where anyone can sign up, accepting writes to the address typed: as
+    // for a sign-up, a mailbox only gets so many of these messages.
+    if state.svc.registration_open() && !state.verify_limiter.check(&typed) {
+        return Err(rate_limited());
+    }
+    let accepted = state
         .run(move |svc| {
             // The cap on accounts holds for invitations too, except those
             // of an administrator, who set the cap and may go past it.
@@ -709,16 +841,25 @@ async fn accept_invitation(
                     ));
                 }
             }
-            let invitation = accounts::peek_invitation(&svc.store, &token)?.id;
-            let user =
-                accounts::accept_invitation(&svc.store, &token, &b.email, &b.name, &b.password, &locale)?;
-            svc.store.inherit_user_origin(&invitation, &user.id)?;
-            let session = accounts::open_session_with_password(&svc.store, &user, &b.password, &ua)?;
-            Ok((user, session))
+            match accounts::accept_invitation(&svc.store, &token, &b.email, &b.name, &b.password, &locale)? {
+                Accepted::Joined(user) => {
+                    let session = accounts::open_session_with_password(&svc.store, &user, &b.password, &ua)?;
+                    Ok(Ok((user, session)))
+                }
+                Accepted::Unconfirmed(outcome) => Ok(Err(outcome)),
+            }
         })
         .await?;
-    state.tell_people_around(&user.id).await;
-    Ok(signed_in(&state, &headers, &user, &session, false))
+    match accepted {
+        Ok((user, session)) => {
+            state.tell_people_around(&user.id).await;
+            Ok(signed_in(&state, &headers, &user, &session, false))
+        }
+        Err(outcome) => {
+            tell_the_address(&state, &headers, outcome);
+            Ok((StatusCode::ACCEPTED, Json(json!({ "pending_email": typed }))).into_response())
+        }
+    }
 }
 
 async fn list_invitations(State(state): State<AppState>, caller: Caller) -> ApiResult<Json<Value>> {
@@ -766,8 +907,8 @@ async fn create_invitation(
 ) -> ApiResult<Json<Value>> {
     let caller = caller.first_party_or_key(apikeys::SCOPE_INVITATIONS_CREATE)?;
     let inviter = caller.user.clone();
-    let (email, send, role) = (b.email.clone(), b.send, b.role);
-    let (inv, token) = state
+    let (send, role) = (b.send, b.role);
+    let created = state
         .run(move |svc| {
             // Where anyone can sign up, an invitation is for guests of a
             // folder. A member account made from one would skip the
@@ -832,14 +973,24 @@ async fn create_invitation(
             for g in &mut inv.grants {
                 g.path = svc.readable_path(&caller.principal, &g.brain_id, std::mem::take(&mut g.path));
             }
-            Ok((inv, token))
+            // The link sent to the address is not the one shown to the
+            // author: coming with it proves that the person reads that
+            // mailbox, which the author's own link cannot.
+            let mailed = match (b.send, &inv.email) {
+                (true, Some(_)) => Some(accounts::invitation_mail_token(&svc.store, &inv)?),
+                _ => None,
+            };
+            Ok((inv, token, mailed))
         })
         .await?;
-    let url = format!("{}/invite/{token}", state.base_url(&headers));
+    let (inv, token, mailed) = created;
+    let base = state.base_url(&headers);
+    let url = format!("{base}/invite/{token}");
     let mut sent = false;
-    if let (true, Some(email)) = (send, email.filter(|e| !e.trim().is_empty())) {
-        let p = params(&[("inviter", &inviter.name), ("role", role.as_str()), ("url", &url)]);
-        sent = state.notify_email(email.trim(), Event::Invitation, &inviter.locale, p).await;
+    if let (true, Some(email), Some(mailed)) = (send, &inv.email, mailed) {
+        let link = format!("{base}/invite/{mailed}");
+        let p = params(&[("inviter", &inviter.name), ("role", role.as_str()), ("url", &link)]);
+        sent = state.notify_email(email, Event::Invitation, &inviter.locale, p).await;
     }
     Ok(Json(json!({ "invitation": inv, "url": url, "sent": sent })))
 }
@@ -1067,12 +1218,13 @@ async fn reset_link(
             // A reset link opens the account, and with it its brains: where
             // administrators do not read them, they only make their own.
             // People reset their password by e-mail, which open
-            // registration requires.
-            if svc.registration_open() && id != caller.user.id {
+            // registration requires. The same holds, for good, for an
+            // account that owns brains made while registration was open.
+            if id != caller.user.id && svc.account_is_private(&id)? {
                 return Err(Error::new(
                     memex_core::ErrorKind::Forbidden,
                     "error-reset-link-private",
-                    "reset links for other accounts are not available while registration is open",
+                    "reset links are not available for an account whose brains administrators do not open",
                 ));
             }
             accounts::create_password_reset(&svc.store, &id)

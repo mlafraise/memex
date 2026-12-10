@@ -29,10 +29,21 @@ notify-account-exists-subject = You already have an account on { $instance }
 notify-account-exists-body = Someone, probably you, tried to create an account on { $instance } with this address, which already has one. Nothing was changed. If you forgot your password, ask for a new one from the sign-in page.
 notify-account-exists-action = Sign in
 
+# --- Change of the account's address, told to the address it had ---
+notify-email-change-requested-subject = A change of e-mail address was requested on { $instance }
+notify-email-change-requested-body = Someone who knows your password asked to replace the e-mail address of your account on { $instance } with { $address }. Nothing changes until the link sent to that address is opened.
+notify-email-change-requested-how = If this was you, there is nothing to do. If it was not, sign in and change your password now: that cancels the change.
+notify-email-change-requested-action = Sign in
+notify-email-changed-subject = The e-mail address of your account on { $instance } changed
+notify-email-changed-body = The e-mail address of your account on { $instance } is now { $address }. Messages about the account, password-reset links included, are no longer sent to this address.
+notify-email-changed-how = If this was you, there is nothing to do. If it was not, contact the people who run { $instance } without delay.
+
 # --- Folder shared with someone who has no account yet ---
-notify-share-invitation-subject = “{ $brain }” was shared with you on { $instance }
-notify-share-invitation-body = { $actor } shared the brain “{ $brain }” with you on { $instance }, a shared space for Markdown notes.
-notify-share-invitation-body-anon = The brain “{ $brain }” was shared with you on { $instance }, a shared space for Markdown notes.
+# The recipient has no account: the subject carries no text chosen by a
+# member, and the names in the body stay between quotation marks.
+notify-share-invitation-subject = A brain was shared with you on { $instance }
+notify-share-invitation-body = Someone who signs as “{ $actor }” shared with you a brain they named “{ $brain }” on { $instance }, a shared space for Markdown notes.
+notify-share-invitation-body-anon = A brain named “{ $brain }” was shared with you on { $instance }, a shared space for Markdown notes.
 notify-share-invitation-how = Create an account with this e-mail address to open it: it will be waiting for you once your address is confirmed.
 notify-share-invitation-action = Create my account
 
@@ -64,6 +75,8 @@ notify-event-invitation = Invitation to join the instance
 notify-event-password-reset = Password reset
 notify-event-email-verification = Confirmation of an e-mail address
 notify-event-account-exists = Sign-up with an address that already has an account
+notify-event-email-change-requested = Change of e-mail address requested
+notify-event-email-changed = E-mail address of the account changed
 notify-event-share-invitation = Folder shared with someone who has no account yet
 notify-event-access-granted = Access to a brain, a folder or a note
 notify-event-ai-connected = AI application connected to the account

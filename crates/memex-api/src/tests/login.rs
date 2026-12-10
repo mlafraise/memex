@@ -189,3 +189,78 @@ async fn a_burst_of_guesses_does_not_outrun_the_count() {
     assert_eq!(tried, 3, "{statuses:?}");
     assert_eq!(statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 9);
 }
+
+/// F3: a session is not a place to guess the password from. The requests
+/// that confirm it share the budget of failed sign-ins for an account.
+#[tokio::test]
+async fn confirming_the_password_wrongly_is_counted_and_ends_the_session() {
+    let s = proxied().await;
+    let admin = s.admin().await;
+    set(&s, &admin, json!({"login_account_attempts": 4, "login_window_minutes": 5})).await;
+    let (member, _) = s.invite(&admin, "lin@example.test", "member", json!([])).await;
+
+    // Every endpoint that asks for the current password counts.
+    let attempts = [
+        member.post(s.api("/me/password")).json(&json!({"current": WRONG, "new": "another-long-one"})),
+        member.post(s.api("/me/recovery-key")).json(&json!({"password": WRONG})),
+        member.patch(s.api("/me")).json(&json!({"email": "new@example.test", "current_password": WRONG})),
+        member.delete(s.api("/me")).json(&json!({"password": WRONG})),
+    ];
+    for attempt in attempts {
+        let res = attempt.send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let v: Value = res.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "error-credentials");
+    }
+    // What needs no password does not count, and the session is still there.
+    let res = member.patch(s.api("/me")).json(&json!({"name": "Lin"})).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // The budget is spent: even the right password is refused now, and
+    // the session that was guessing is closed.
+    let res = member
+        .post(s.api("/me/password"))
+        .json(&json!({"current": PW, "new": "another-long-one"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let cleared =
+        res.headers().get("set-cookie").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    assert!(cleared.contains("Max-Age=0"), "the cookie is cleared: {cleared}");
+    assert_eq!(member.get(s.api("/me")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    // The password did not change, and another account is not affected.
+    let (status, _) = sign_in(&s, "203.0.113.7", "lin@example.test", PW).await;
+    assert_eq!(status, StatusCode::OK);
+    let res = admin.post(s.api("/me/recovery-key")).json(&json!({"password": WRONG})).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn confirming_the_password_rightly_costs_nothing() {
+    let s = proxied().await;
+    let admin = s.admin().await;
+    set(&s, &admin, json!({"login_account_attempts": 2})).await;
+    let (member, _) = s.invite(&admin, "lin@example.test", "member", json!([])).await;
+    let mut password = PW.to_string();
+    // More right answers than the budget of wrong ones, and refusals that
+    // are not about the password (a weak new one) in between.
+    for round in 0..4 {
+        let weak = json!({"current": password, "new": "short"});
+        let res = member.post(s.api("/me/password")).json(&weak).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let new = format!("a-long-password-{round}");
+        let res = member
+            .post(s.api("/me/password"))
+            .json(&json!({"current": password, "new": new}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "round {round}");
+        password = new;
+    }
+    // One slip is forgiven within the budget.
+    let res = member.post(s.api("/me/recovery-key")).json(&json!({"password": WRONG})).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(member.get(s.api("/me")).send().await.unwrap().status(), StatusCode::OK);
+}

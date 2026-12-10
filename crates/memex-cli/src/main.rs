@@ -102,6 +102,17 @@ fn run(cli: Cli, ui: ui::Ui, language_known: bool) -> Result<()> {
             return Ok(());
         }
     };
+    // The commands that write to the data directory keep what they create
+    // to the account running them. The others install or replace programs
+    // and system files, which other accounts must be able to read: they
+    // keep the umask they were given.
+    let installs = matches!(
+        command,
+        Command::Setup | Command::Install(_) | Command::Update(_) | Command::Uninstall(_) | Command::Version
+    );
+    if !installs {
+        memex_cli::util::private_umask();
+    }
     if let Command::Serve = command {
         let config = if cli.config.exists() { Config::load(&cli.config)? } else { Config::default() };
         config::set_active_path(&cli.config);

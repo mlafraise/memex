@@ -11,6 +11,7 @@
 //!   ordinary, visible lines.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Line that opens an archived passage.
@@ -316,32 +317,179 @@ pub fn restore_at(text: &str, offset: usize) -> Option<String> {
 }
 
 /// Restores every archived passage, nested ones included.
+///
+/// One pass over the note, whatever the number of passages: every marker
+/// line that has its pair is left out, and nothing else changes.
 pub fn restore_all(text: &str) -> String {
-    let mut text = text.to_string();
-    loop {
-        let scan = scan(&text);
-        let Some(&(start, end)) = scan.pairs.last() else { return text };
-        text = without_markers(&text, &scan.lines, start, end);
+    let scan = scan(text);
+    if scan.pairs.is_empty() {
+        return text.to_string();
     }
+    let mut is_marker = vec![false; scan.lines.len()];
+    for &(start, end) in &scan.pairs {
+        is_marker[start] = true;
+        is_marker[end] = true;
+    }
+    let mut out = String::with_capacity(text.len());
+    // Line end of the last line kept, when the text ends with it.
+    let mut last_line_end = 0;
+    for (line, _) in scan.lines.iter().zip(&is_marker).filter(|(_, marker)| !**marker) {
+        out.push_str(&text[line.start..line.next]);
+        last_line_end = line.next - line.end;
+    }
+    // An end marker on the last line, without a line end of its own, was
+    // given the one before it when it was written (see `without_markers`).
+    let last = scan.lines.len() - 1;
+    let closes_the_text = scan.lines[last].next == scan.lines[last].end;
+    if let Some(&(start, _)) = scan.pairs.iter().find(|&&(_, end)| end == last && closes_the_text) {
+        if is_marker[start + 1..last].iter().any(|marker| !marker) {
+            out.truncate(out.len() - last_line_end);
+        }
+    }
+    out
 }
 
 /// How many archived passages of `old` are not in `new`: their lines,
 /// whole and in order. A rewrite of a note made from its visible text
 /// alone would drop them.
+///
+/// The time taken is bounded by the size of the two notes. Looking for
+/// every passage at every line that starts like it can cost far more in a
+/// note written for that purpose (thousands of passages opening with the
+/// same line); the search then stops, and the passages it did not get to
+/// count as missing, which is the answer that loses nothing.
 pub fn missing_passages(old: &str, new: &str) -> usize {
     let found = passages(old);
     if found.is_empty() {
         return 0;
     }
     let new_lines: Vec<&str> = new.lines().map(str::trim_end).collect();
+    // Where each line of `new` is, by its text without indentation: a
+    // passage is only looked for where its first line stands.
+    let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, line) in new_lines.iter().enumerate() {
+        places.entry(line.trim_start()).or_default().push(at);
+    }
+    // Lines compared before giving up: a few times the two notes.
+    let mut budget = 1_000_000 + 16 * (new_lines.len() + old.len() / 8);
     found
         .iter()
         .filter(|p| {
             let wanted: Vec<&str> = old[p.inner.clone()].trim().lines().map(str::trim_end).collect();
             let first = wanted.first().copied().unwrap_or("");
-            !new_lines.iter().enumerate().filter(|(_, line)| line.trim_start() == first).any(|(at, _)| {
-                new_lines.len() - at >= wanted.len() && new_lines[at + 1..at + wanted.len()] == wanted[1..]
-            })
+            let rest = wanted.get(1..).unwrap_or_default();
+            let Some(candidates) = places.get(first) else { return true };
+            for &at in candidates {
+                if budget == 0 {
+                    return true;
+                }
+                budget -= 1;
+                let Some(there) = new_lines.get(at + 1..at + 1 + rest.len()) else { continue };
+                let same = there.iter().zip(rest).take_while(|(a, b)| a == b).count();
+                budget = budget.saturating_sub(same);
+                if same == rest.len() {
+                    return false;
+                }
+            }
+            true
         })
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const S: &str = START_MARKER;
+    const E: &str = END_MARKER;
+
+    /// Restoring as it was written first: one pair of markers removed per
+    /// pass over the note. The reference for what the one-pass version
+    /// must return.
+    fn restore_all_pair_by_pair(text: &str) -> String {
+        let mut text = text.to_string();
+        loop {
+            let scan = scan(&text);
+            let Some(&(start, end)) = scan.pairs.last() else { return text };
+            text = without_markers(&text, &scan.lines, start, end);
+        }
+    }
+
+    #[test]
+    fn restoring_in_one_pass_gives_what_pair_by_pair_gave() {
+        let words = ["a", "", S, E, "```", "  <!-- memex:archived -->"];
+        // Every sequence of six lines drawn from the above, with each way
+        // of ending lines and the text.
+        for n in 0..words.len().pow(6) {
+            let mut k = n;
+            let mut lines = Vec::new();
+            for _ in 0..6 {
+                lines.push(words[k % words.len()]);
+                k /= words.len();
+            }
+            for (nl, closed) in [("\n", true), ("\n", false), ("\r\n", true), ("\r\n", false)] {
+                let mut note = lines.join(nl);
+                if closed {
+                    note.push_str(nl);
+                }
+                assert_eq!(restore_all(&note), restore_all_pair_by_pair(&note), "{note:?}");
+                let fronted = format!("---{nl}archived: true{nl}---{nl}{note}");
+                assert_eq!(restore_all(&fronted), restore_all_pair_by_pair(&fronted), "{fronted:?}");
+            }
+        }
+    }
+
+    fn within(limit: Duration, what: &str, work: impl FnOnce()) {
+        let started = Instant::now();
+        work();
+        assert!(started.elapsed() < limit, "{what}: took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn many_passages_are_handled_in_one_pass() {
+        // 40 000 passages, about 2 MB. Pair by pair, restoring them reads
+        // the note 40 000 times.
+        let flat = format!("{S}\nx\n{E}\n").repeat(40_000);
+        assert!(flat.len() > 1_900_000);
+        within(Duration::from_secs(5), "restoring flat passages", || {
+            assert_eq!(restore_all(&flat), "x\n".repeat(40_000));
+        });
+        let nested = format!("{}x\n{}", format!("{S}\n").repeat(40_000), format!("{E}\n").repeat(40_000));
+        within(Duration::from_secs(5), "restoring nested passages", || {
+            assert_eq!(restore_all(&nested), "x\n");
+        });
+        within(Duration::from_secs(5), "the other readings", || {
+            assert_eq!(passages(&flat).len(), 40_000);
+            assert_eq!(passages(&nested).len(), 1);
+            assert_eq!(visible(&flat), "");
+            assert!(restore_at(&nested, 0).is_some());
+            assert!(archive_lines(&flat, 1, 1).is_err());
+            assert_eq!(archive_lines(&nested, 0, 3), Err(RangeError::AlreadyArchived));
+        });
+    }
+
+    #[test]
+    fn looking_for_dropped_passages_is_bounded() {
+        // Every passage is found where it was.
+        let flat: String = (0..40_000).map(|i| format!("{S}\nline {i}\n{E}\n")).collect();
+        within(Duration::from_secs(5), "passages that are all there", || {
+            assert_eq!(missing_passages(&flat, &flat), 0);
+            assert_eq!(missing_passages(&flat, ""), 40_000);
+        });
+        // 20 000 passages that open with the same line, against a note
+        // made of that line: every passage has a million places to be
+        // looked for. The search gives up; what it did not get to counts
+        // as missing, and none of these is there anyway.
+        let same_start: String = (0..20_000).map(|i| format!("{S}\na\na\nend {i}\n{E}\n")).collect();
+        let only_a = "a\n".repeat(1_000_000);
+        within(Duration::from_secs(10), "passages with a million candidates each", || {
+            assert_eq!(missing_passages(&same_start, &only_a), 20_000);
+        });
+        // A passage that is there is found whatever the rest costs.
+        let kept = format!("{S}\nkept\nlines\n{E}\n{same_start}");
+        within(Duration::from_secs(10), "a kept passage among costly ones", || {
+            assert_eq!(missing_passages(&kept, &format!("kept\nlines\n{only_a}")), 20_000);
+        });
+    }
 }

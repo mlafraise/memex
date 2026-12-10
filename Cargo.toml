@@ -55,7 +55,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "limit", "compression-gzip", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 blake3 = "1"
 sha2 = "0.10"

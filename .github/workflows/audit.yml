@@ -1,0 +1,44 @@
+# Checks the three lockfiles against the RustSec advisory database: every
+# week, when a lockfile changes, and on demand. An advisory that applies to
+# a locked version fails the run, until the dependency is updated.
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.lock"
+      - ".github/workflows/audit.yml"
+  pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - ".github/workflows/audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile:
+          - Cargo.lock
+          - crates/memex-ui/Cargo.lock
+          - apps/desktop/src-tauri/Cargo.lock
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        env:
+          # The repository uses SHA-256 object ids; checkout's `git init` defaults to SHA-1.
+          GIT_DEFAULT_HASH: sha256
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-audit
+      - name: Audit ${{ matrix.lockfile }}
+        run: cargo audit --file "${{ matrix.lockfile }}"

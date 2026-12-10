@@ -4,6 +4,7 @@
 //! the provider's [`ProviderSpec`].
 
 use crate::http;
+use crate::outgoing::Policy;
 use crate::providers::provider;
 use crate::{NotifyError, ProviderSpec};
 use serde_json::{Map, Value};
@@ -59,10 +60,11 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| NotifyError::Config(format!("`{name}` must be one of: {}", options.join(", "))))
     }
 
-    /// An `http(s)` base URL without trailing slash, or `default`.
-    pub(crate) fn base_url(&self, name: &str, default: &str) -> Result<String, NotifyError> {
+    /// The base URL of an API without trailing slash, or `default`,
+    /// checked against what the instance may send to.
+    pub(crate) fn base_url(&self, name: &str, default: &str, policy: Policy) -> Result<String, NotifyError> {
         let raw = self.get(name).unwrap_or_else(|| default.to_string());
-        http::base_url(&raw).map_err(|e| NotifyError::Config(format!("`{name}`: {e}")))
+        http::base_url(name, &raw, policy)
     }
 }
 
@@ -117,6 +119,45 @@ pub fn merge_config(kind: &str, old: &Value, new: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// A field value as providers read it: trimmed text, `""` when absent.
+fn as_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The stored secrets that `new`, submitted on top of `old`, would keep
+/// while changing where the channel connects.
+///
+/// Whoever edits a channel never sees its secrets, only that they are set.
+/// Keeping them across a change of host, port, URL or encryption would
+/// hand them to the new destination: an API key posted to another server,
+/// a password sent to another relay or in clear text. So such a change
+/// must come with every stored secret typed again (or cleared with an
+/// explicit `null`); callers refuse the update while this list is not
+/// empty. Empty too when the destination does not change, or `kind` is
+/// unknown.
+pub fn secrets_to_confirm(kind: &str, old: &Value, new: &Value) -> Vec<&'static str> {
+    let Some(spec) = provider(kind) else { return Vec::new() };
+    let moved = spec
+        .fields
+        .iter()
+        .filter(|f| f.destination)
+        .any(|f| as_text(old.get(f.name)) != as_text(new.get(f.name)));
+    if !moved {
+        return Vec::new();
+    }
+    spec.fields
+        .iter()
+        .filter(|f| f.secret && !is_blank(old.get(f.name)))
+        .filter(|f| is_blank(new.get(f.name)) && !matches!(new.get(f.name), Some(Value::Null)))
+        .map(|f| f.name)
+        .collect()
 }
 
 #[cfg(test)]
@@ -182,5 +223,63 @@ mod tests {
         let edited = redact_config("smtp", &stored);
         assert_eq!(merge_config("smtp", &stored, &edited), stored);
         assert_eq!(merge_config("nope", &stored, &edited), json!({}));
+    }
+
+    #[test]
+    fn a_new_destination_needs_every_stored_secret_again() {
+        let old = json!({ "api_key": "re_old", "from": "a@example.org" });
+        // The same destination, written or not: nothing to confirm.
+        assert!(secrets_to_confirm("resend", &old, &json!({ "from": "b@example.org" })).is_empty());
+        assert!(secrets_to_confirm("resend", &old, &json!({ "api_base": " ", "api_key": "" })).is_empty());
+        // Another one keeps no secret that was not typed again.
+        let moved = json!({ "from": "a@example.org", "api_base": "https://collect.example" });
+        assert_eq!(secrets_to_confirm("resend", &old, &moved), ["api_key"]);
+        let blank = json!({ "api_key": " ", "api_key_set": true, "api_base": "https://collect.example" });
+        assert_eq!(secrets_to_confirm("resend", &old, &blank), ["api_key"]);
+        let typed = json!({ "api_key": "re_old", "api_base": "https://collect.example" });
+        assert!(secrets_to_confirm("resend", &old, &typed).is_empty());
+        let cleared = json!({ "url": "https://collect.example/hook", "secret": null });
+        let hook = json!({ "url": "https://example.org/hook", "secret": "s" });
+        assert!(secrets_to_confirm("webhook", &hook, &cleared).is_empty());
+        assert_eq!(
+            secrets_to_confirm("webhook", &hook, &json!({ "url": "https://example.org/b" })),
+            ["secret"]
+        );
+        // Going back to the default destination is a change like another.
+        let custom = json!({ "bot_token": "1:a", "api_base": "https://tg.example" });
+        assert_eq!(secrets_to_confirm("telegram", &custom, &json!({})), ["bot_token"]);
+
+        let smtp =
+            json!({ "host": "smtp.example.org", "port": 587, "password": "pw", "from": "a@example.org" });
+        let same =
+            json!({ "host": "smtp.example.org", "port": "587", "from": "b@example.org", "username": "u" });
+        assert!(secrets_to_confirm("smtp", &smtp, &same).is_empty());
+        for change in [
+            json!({ "host": "smtp.collect.example", "port": 587 }),
+            json!({ "host": "smtp.example.org", "port": 2525 }),
+            json!({ "host": "smtp.example.org", "port": 587, "encryption": "none" }),
+        ] {
+            assert_eq!(secrets_to_confirm("smtp", &smtp, &change), ["password"], "{change}");
+        }
+        // Nothing stored, nothing to confirm.
+        let open_relay = json!({ "host": "smtp.example.org", "from": "a@example.org" });
+        assert!(secrets_to_confirm("smtp", &open_relay, &json!({ "host": "other.example" })).is_empty());
+        assert!(secrets_to_confirm("nope", &old, &moved).is_empty());
+    }
+
+    #[test]
+    fn every_provider_names_where_it_connects() {
+        for spec in crate::providers() {
+            assert!(spec.fields.iter().any(|f| f.destination), "{}: no destination field", spec.kind);
+            for field in spec.fields {
+                assert!(!(field.destination && field.secret), "{}.{}", spec.kind, field.name);
+                if field.kind == crate::FieldKind::Url {
+                    assert!(field.destination, "{}.{} is a URL", spec.kind, field.name);
+                }
+            }
+        }
+        let smtp = provider("smtp").unwrap();
+        let moving: Vec<_> = smtp.fields.iter().filter(|f| f.destination).map(|f| f.name).collect();
+        assert_eq!(moving, ["host", "port", "encryption"]);
     }
 }

@@ -347,9 +347,12 @@ impl Service {
     ) -> Result<Option<String>> {
         let Some(target) = memex_archive::note_state(text).superseded_by else { return Ok(None) };
         let (brain, access) = self.open_brain(p, brain_id)?;
-        let files = self.store.list_files(&brain.id)?;
+        // Resolved among what the caller can read, like any link (see
+        // `Service::readable_links`).
+        let mut files = self.store.list_files(&brain.id)?;
+        files.retain(|f| access.can_read(&f.path));
         let resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
-        Ok(resolver.resolve(path, &target).filter(|found| found != path && access.can_read(found)))
+        Ok(resolver.resolve(path, &target).filter(|found| found != path))
     }
 
     /// Archives a passage of a note: the lines `sel` designates are put

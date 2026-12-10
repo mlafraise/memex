@@ -13,6 +13,7 @@ use std::sync::Arc;
 mod archive;
 mod encryption;
 mod events;
+mod hardening;
 mod hosted;
 mod integrations;
 mod login;
@@ -38,6 +39,13 @@ async fn serve_router(router: Router) -> String {
 
 async fn server() -> Server {
     server_with(ApiOptions::default()).await
+}
+
+/// An instance whose operator allowed notification channels to send to
+/// private addresses: the provider stand-ins of the tests are on this
+/// machine.
+fn local_sinks() -> ApiOptions {
+    ApiOptions { notify_allow_private: true, ..Default::default() }
 }
 
 async fn server_with(options: ApiOptions) -> Server {
@@ -557,7 +565,7 @@ async fn notification_channels_and_test_button() {
     ))
     .await;
 
-    let s = server().await;
+    let s = server_with(local_sinks()).await;
     let admin = s.admin().await;
     let v: Value = admin.get(s.api("/admin/notify/providers")).send().await.unwrap().json().await.unwrap();
     assert_eq!(v["providers"].as_array().unwrap().len(), 6);

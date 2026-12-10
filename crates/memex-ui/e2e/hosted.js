@@ -165,9 +165,17 @@ const T = {
     const link = linkIn(await mailFor(ZOE, before), 'verify-email');
     assert(link !== first, 'a new link');
     await page.goto(BASE + first);
+    await page.locator('[data-action=confirm-email]').click();
     await page.locator('[data-screen=verify-failed]').waitFor();
     consoleErrors.length = 0; // the dead link logs its 404
+    // Opening the link confirms nothing: that takes the button.
     await page.goto(BASE + link);
+    await page.locator('[data-screen=verify]').waitFor();
+    await page.waitForLoadState('networkidle');
+    const early = await zoe.ctx.request.post(BASE + '/api/v1/auth/login', { data: { email: ZOE, password: PASSWORD } });
+    assert(early.status() === 403, 'a link that was only opened confirms nothing');
+    consoleErrors.length = 0;
+    await page.locator('[data-action=confirm-email]').click();
     await page.locator('[data-screen=verified]', { hasText: T.confirmed }).waitFor();
     assert((await zoe.ctx.request.get(BASE + '/api/v1/me')).status() === 401, 'the link signs nobody in');
     await page.locator('[data-screen=verified] a.btn').click();
@@ -241,6 +249,7 @@ const T = {
     await signUpForm(yan.page, 'Yan Hosted', YAN);
     await yan.page.locator('[data-screen=signup-sent]').waitFor();
     await yan.page.goto(BASE + linkIn(await mailFor(YAN, seen), 'verify-email'));
+    await yan.page.locator('[data-action=confirm-email]').click();
     await yan.page.locator('[data-screen=verified]').waitFor();
     await signIn(yan.page, YAN);
     await yan.page.getByText(T.noBrain).waitFor();
@@ -299,6 +308,7 @@ const T = {
     await kim.page.locator('[data-screen=signup-sent]').waitFor();
     assert((await zoe.api.get(`/brains/${slug}/shares`)).shares.length === 1, 'still waiting until the address is confirmed');
     await kim.page.goto(BASE + linkIn(await mailFor(KIM, seen), 'verify-email'));
+    await kim.page.locator('[data-action=confirm-email]').click();
     await kim.page.locator('[data-screen=verified]').waitFor();
     await signIn(kim.page, KIM);
     await kim.page.locator('.brain-switch', { hasText: 'Clients' }).waitFor({ timeout: 10000 });

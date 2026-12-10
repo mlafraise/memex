@@ -14,7 +14,10 @@
 //! use memex_notify::{build, render, Event};
 //!
 //! let config = serde_json::json!({ "bot_token": "123:abc" });
-//! let channel = build("telegram", &config)?;
+//! // What channels may connect to: public addresses over `https`, unless
+//! // the operator of the instance allowed private destinations.
+//! let policy = memex_notify::outgoing::Policy { allow_private: false, is_public: |ip| !ip.is_loopback() };
+//! let channel = build("telegram", &config, policy)?;
 //! let params = HashMap::from([("instance".to_string(), "brain.example.org".to_string())]);
 //! channel.send("123456789", &render(Event::Test, "fr", &params)).await?;
 //! # Ok(()) }
@@ -34,7 +37,7 @@ mod spec;
 mod test_support;
 
 pub use address::validate_address;
-pub use config::{merge_config, redact_config};
+pub use config::{merge_config, redact_config, secrets_to_confirm};
 pub use event::{render, Event};
 pub use providers::{build, provider, providers};
 pub use spec::{AddressKind, FieldKind, FieldSpec, ProviderSpec};
@@ -98,6 +101,10 @@ pub enum NotifyError {
     /// The recipient address is not valid for this channel.
     #[error("invalid recipient address: {0}")]
     Address(String),
+    /// The destination is one this instance does not send to: a private
+    /// address, or a host that does not resolve.
+    #[error("the destination is refused: {0}")]
+    Destination(String),
     /// The provider could not be reached (DNS, TLS, timeout, ...).
     #[error("could not reach the provider: {0}")]
     Transport(String),
@@ -109,6 +116,22 @@ pub enum NotifyError {
         /// Start of the provider's answer, for diagnostics.
         body: String,
     },
+}
+
+impl NotifyError {
+    /// The error as it may be shown to whoever asked for the message,
+    /// through the API: what this instance decided or observed, and of
+    /// what the destination answered only the status code. The answer
+    /// itself stays in [`NotifyError::Provider`], for the server log.
+    pub fn public_reason(&self) -> String {
+        match self {
+            NotifyError::Config(_) | NotifyError::Address(_) | NotifyError::Destination(_) => {
+                self.to_string()
+            }
+            NotifyError::Transport(_) => "could not reach the provider".to_string(),
+            NotifyError::Provider { status, .. } => format!("the provider answered with status {status}"),
+        }
+    }
 }
 
 /// A configured way to deliver a [`Message`].

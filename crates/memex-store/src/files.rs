@@ -687,6 +687,63 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Sequence number of the latest deletion recorded at `path` (a move
+    /// away is one), or 0 when the path was never emptied. What was written
+    /// there after it is the current life of the file.
+    pub fn last_delete_seq(&self, brain_id: &str, path: &str) -> Result<i64> {
+        let path = self.codec(brain_id)?.path_in(path)?;
+        self.conn()
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM changes
+                 WHERE brain_id = ?1 AND path = ?2 AND op = 'delete'",
+                params![brain_id, path],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+
+    /// For each path deleted at or after change `from`, the sequence number
+    /// of its latest deletion. A path that is absent was not emptied since.
+    pub fn last_deletes_from(&self, brain_id: &str, from: i64) -> Result<HashMap<String, i64>> {
+        let codec = self.codec(brain_id)?;
+        let rows: Vec<(String, i64)> = {
+            let conn = self.conn();
+            let mut st = conn
+                .prepare(
+                    "SELECT path, MAX(seq) FROM changes
+                     WHERE brain_id = ?1 AND seq >= ?2 AND op = 'delete' GROUP BY path",
+                )
+                .map_err(db_err)?;
+            let rows =
+                st.query_map(params![brain_id, from], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+        };
+        rows.into_iter().map(|(path, seq)| Ok((codec.path_out(path)?, seq))).collect()
+    }
+
+    /// Like [`Store::blob_for_hash`], among the versions recorded after
+    /// change `after` only.
+    pub fn blob_for_hash_after(
+        &self,
+        brain_id: &str,
+        path: &str,
+        hash: &str,
+        after: i64,
+    ) -> Result<Option<String>> {
+        let codec = self.codec(brain_id)?;
+        let (path, Ok(hash)) = (codec.path_in(path)?, codec.hash_in(hash)) else { return Ok(None) };
+        self.conn()
+            .query_row(
+                "SELECT blob_oid FROM changes
+                 WHERE brain_id = ?1 AND path = ?2 AND hash = ?3 AND seq > ?4 AND blob_oid IS NOT NULL
+                 ORDER BY seq DESC LIMIT 1",
+                params![brain_id, path, hash, after],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
     // ----- links ------------------------------------------------------
 
     /// Replaces the outgoing links of a note.
@@ -889,5 +946,31 @@ mod tests {
         s.set_links(&b.id, "a.md", &["b".into(), "c".into(), "b".into()]).unwrap();
         s.set_links(&b.id, "a.md", &["c".into()]).unwrap();
         assert_eq!(s.all_links(&b.id).unwrap(), vec![("a.md".to_string(), "c".to_string())]);
+    }
+
+    #[test]
+    fn the_current_life_of_a_path_starts_after_its_latest_deletion() {
+        let s = Store::memory().unwrap();
+        let u = user(&s, "a@x.io", Role::Admin);
+        let b = brain(&s, "b", &u);
+        let gone =
+            |path: &str| NewChange { op: ChangeOp::Delete, hash: None, blob_oid: None, ..put(path, "") };
+        // seq 1..=6
+        s.record_changes(&b.id, &[put("a.md", "h1"), put("b.md", "h2")]).unwrap();
+        s.record_changes(&b.id, &[gone("a.md")]).unwrap();
+        s.record_changes(&b.id, &[put("a.md", "h3"), gone("a.md"), put("a.md", "h1")]).unwrap();
+
+        assert_eq!(s.last_delete_seq(&b.id, "a.md").unwrap(), 5);
+        assert_eq!(s.last_delete_seq(&b.id, "b.md").unwrap(), 0);
+        assert_eq!(s.last_delete_seq(&b.id, "missing.md").unwrap(), 0);
+        assert_eq!(s.last_deletes_from(&b.id, 1).unwrap(), HashMap::from([("a.md".to_string(), 5)]));
+        assert_eq!(s.last_deletes_from(&b.id, 5).unwrap().len(), 1);
+        assert!(s.last_deletes_from(&b.id, 6).unwrap().is_empty());
+        // The same content, written in two lives: only the current one counts.
+        assert!(s.blob_for_hash(&b.id, "a.md", "h3").unwrap().is_some());
+        assert!(s.blob_for_hash_after(&b.id, "a.md", "h3", 5).unwrap().is_none());
+        assert!(s.blob_for_hash_after(&b.id, "a.md", "h1", 5).unwrap().is_some());
+        assert!(s.blob_for_hash_after(&b.id, "a.md", "h1", 6).unwrap().is_none());
+        assert!(s.blob_for_hash_after(&b.id, "a.md", "h3", 0).unwrap().is_some());
     }
 }

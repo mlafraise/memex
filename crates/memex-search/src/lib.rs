@@ -34,8 +34,11 @@ const REBUILD_MARK: &str = "memex.rebuild";
 /// Name of the registered analyzer. Bump the suffix whenever the analysis
 /// chain or the schema changes: the schema mismatch triggers a rebuild.
 const TOKENIZER: &str = "memex_fold_v3";
-/// Indexed (and stored) body is capped to keep huge files from bloating the index.
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Indexed (and stored) body is capped to keep huge files from bloating the
+/// index, and the time spent on one note bounded: beyond its first megabyte
+/// a note is stored and synced, not searched. Links are read from the same
+/// part of it (see [`links::extract_links`]).
+pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Tokens longer than this are neither indexed nor searched.
 const MAX_TOKEN_BYTES: usize = 64;
 /// Maximum number of query clauses taken from the user input.

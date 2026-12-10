@@ -117,6 +117,10 @@ never logged.
 
 Needs `login_links = true`.
 
+Where sign-ups are open, an account made from an invitation must first
+confirm its address with the link sent to it ([hosting](hosting.md)): a
+login link for it is refused until then.
+
 ```
 POST /api/v1/login-links
 {"user": "acme@example.org", "redirect": "/b/portal/Customers/acme?embed=1", "ttl_seconds": 60}

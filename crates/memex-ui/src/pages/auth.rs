@@ -346,41 +346,62 @@ pub fn SignUp() -> impl IntoView {
     }
 }
 
-/// Landing page of a confirmation link: confirms the address, then sends
-/// the person to the sign-in page (or back to the app after a change of
-/// address made while signed in).
+/// Landing page of a confirmation link. Nothing is confirmed by opening
+/// it: the person presses a button. Mail filters and link previews open
+/// the links of a message on their own, and a confirmation they triggered
+/// would vouch for a sign-up nobody looked at. Once confirmed, the page
+/// sends the person to the sign-in page (or back to the app after a change
+/// of address made while signed in).
 #[component]
 pub fn VerifyEmail(token: String) -> impl IntoView {
     let state = app();
     let outcome = RwSignal::new(None::<Result<String, String>>);
-    spawn_local(async move {
-        #[derive(serde::Deserialize)]
-        struct Confirmed {
-            #[serde(default)]
-            email: String,
+    let busy = RwSignal::new(false);
+    let token = StoredValue::new(token);
+    let confirm = move |_| {
+        if busy.get_untracked() {
+            return;
         }
-        let path = format!("/auth/verify/{}", util::encode_query(&token));
-        match api::post_empty::<Confirmed>(&path).await {
-            Ok(confirmed) => {
-                outcome.set(Some(Ok(confirmed.email)));
-                // Signed in on this device: the profile shows the new address.
-                if matches!(state.session.get_untracked(), state::Session::SignedIn(_)) {
-                    state.load_me().await;
-                }
+        busy.set(true);
+        spawn_local(async move {
+            #[derive(serde::Deserialize)]
+            struct Confirmed {
+                #[serde(default)]
+                email: String,
             }
-            Err(e) if e.is_not_found() => outcome.set(Some(Err(t("ui-verify-failed")))),
-            Err(e) => outcome.set(Some(Err(e.text()))),
-        }
-    });
+            let path = format!("/auth/verify/{}", util::encode_query(&token.get_value()));
+            match api::post_empty::<Confirmed>(&path).await {
+                Ok(confirmed) => {
+                    outcome.set(Some(Ok(confirmed.email)));
+                    // Signed in on this device: the profile shows the new address.
+                    if matches!(state.session.get_untracked(), state::Session::SignedIn(_)) {
+                        state.load_me().await;
+                    }
+                }
+                Err(e) if e.is_not_found() => outcome.set(Some(Err(t("ui-verify-failed")))),
+                Err(e) => outcome.set(Some(Err(e.text()))),
+            }
+            busy.set(false);
+        });
+    };
     let signed_in = move || matches!(state.session.get(), state::Session::SignedIn(_));
 
     view! {
         <AuthLayout>
             {move || match outcome.get() {
                 None => view! {
-                    <div class="form" aria-busy="true">
+                    <div class="form" data-screen="verify">
                         <h1>{tr("ui-verify-title")}</h1>
-                        <crate::components::ui::Skeleton lines=2 />
+                        <p class="muted">{move || ta("ui-verify-hint", &[("instance", &state.instance_name())])}</p>
+                        <button
+                            class="btn primary block"
+                            type="button"
+                            data-action="confirm-email"
+                            disabled=move || busy.get()
+                            on:click=confirm
+                        >
+                            {tr("ui-verify-confirm")}
+                        </button>
                     </div>
                 }
                     .into_any(),
@@ -519,7 +540,17 @@ pub fn Invite(token: String) -> impl IntoView {
     let password = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // Where anyone can sign up, the address typed must be confirmed first:
+    // the account waits for the link sent to it.
+    let sent = RwSignal::new(None::<String>);
     let token = StoredValue::new(token);
+
+    /// Either the account, signed in, or the address a link was sent to.
+    #[derive(serde::Deserialize)]
+    struct Accepted {
+        user: Option<User>,
+        pending_email: Option<String>,
+    }
 
     spawn_local(async move {
         let path = format!("/invite/{}", util::encode_query(&token.get_value()));
@@ -549,11 +580,12 @@ pub fn Invite(token: String) -> impl IntoView {
         });
         spawn_local(async move {
             let path = format!("/invite/{}", util::encode_query(&token.get_value()));
-            match api::send::<_, UserEnvelope>("POST", &path, &body).await {
-                Ok(res) => {
-                    state.signed_in(res.user);
+            match api::send::<_, Accepted>("POST", &path, &body).await {
+                Ok(Accepted { user: Some(user), .. }) => {
+                    state.signed_in(user);
                     state::nav_replace("/");
                 }
+                Ok(Accepted { pending_email, .. }) => sent.set(Some(pending_email.unwrap_or_default())),
                 Err(e) => error.set(Some(e.text())),
             }
             busy.set(false);
@@ -562,9 +594,17 @@ pub fn Invite(token: String) -> impl IntoView {
 
     view! {
         <AuthLayout>
-            {move || match info.get() {
-                None => view! { <crate::components::ui::Skeleton lines=4 /> }.into_any(),
-                Some(Err(message)) => {
+            {move || match (sent.get(), info.get()) {
+                (Some(address), _) => view! {
+                    <div class="form" data-screen="invite-sent">
+                        <h1>{tr("ui-signup-sent-title")}</h1>
+                        <p class="muted">{move || ta("ui-signup-sent", &[("email", &address)])}</p>
+                        <a class="link-btn" href="/login">{tr("ui-back-to-login")}</a>
+                    </div>
+                }
+                    .into_any(),
+                (None, None) => view! { <crate::components::ui::Skeleton lines=4 /> }.into_any(),
+                (None, Some(Err(message))) => {
                     view! {
                         <div class="form">
                             <h1>{tr("ui-invite-invalid-title")}</h1>
@@ -574,7 +614,7 @@ pub fn Invite(token: String) -> impl IntoView {
                     }
                         .into_any()
                 }
-                Some(Ok(i)) => {
+                (None, Some(Ok(i))) => {
                     let instance = i.instance_name.clone();
                     let inviter = i.inviter.clone().unwrap_or_default();
                     let role = i.role.clone();

@@ -50,7 +50,7 @@ fn note_keys(plan: &Plan) -> Vec<&'static str> {
 /// Steps every root + systemd installation starts and ends with.
 const PREFIX: [&str; 5] = [
     "create system user memex",
-    "mkdir /var/lib/memex 0750 memex:memex",
+    "mkdir /var/lib/memex 0700 memex:memex",
     "mkdir /var/lib/memex/bin 0755 memex:memex",
     "install /usr/local/bin/memex -> /var/lib/memex/bin/memex",
     "link /usr/local/bin/memex -> /var/lib/memex/bin/memex",
@@ -375,7 +375,7 @@ fn plan_without_root_or_systemd() {
     assert_eq!(
         plan.lines(),
         [
-            "mkdir /home/ada/memex 0750",
+            "mkdir /home/ada/memex 0700",
             "mkdir /home/ada/memex/bin 0755",
             "download https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -> /home/ada/memex/bin/cloudflared",
             "mkdir /home/ada/memex 0755",
@@ -401,7 +401,7 @@ fn plan_without_root_or_systemd() {
     assert_eq!(
         plan.lines(),
         [
-            "mkdir /var/lib/memex 0750",
+            "mkdir /var/lib/memex 0700",
             "mkdir /var/lib/memex/bin 0755",
             "install /usr/local/bin/memex -> /var/lib/memex/bin/memex",
             "link /usr/local/bin/memex -> /var/lib/memex/bin/memex",
@@ -586,7 +586,7 @@ WorkingDirectory=/var/lib/memex
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
-UMask=0027
+UMask=0077
 
 # Hardening. The data directory is the only writable location; it also holds
 # the binary (/var/lib/memex/bin) so that self-updates work.
@@ -704,8 +704,8 @@ fn apply_domain_nginx_end_to_end() {
     let expected: Vec<String> = [
         "run nginx -t".into(),
         format!("run useradd --system --user-group --home-dir {d} --no-create-home --shell /usr/sbin/nologin memex"),
-        format!("mkdir {d} 0750"),
-        format!("run chmod 0750 {d}"),
+        format!("mkdir {d} 0700"),
+        format!("run chmod 0700 {d}"),
         format!("run chown memex:memex {d}"),
         format!("mkdir {d}/bin 0755"),
         format!("run chown memex:memex {d}/bin"),
@@ -951,7 +951,7 @@ fn domain_behind_nginx_without_systemd_rewrites_an_ip_mode_configuration() {
     let d = a.data_dir.to_string_lossy().into_owned();
     let commands = sys.commands();
     for expected in [
-        format!("chmod 0750 {d}"),
+        format!("chmod 0700 {d}"),
         format!("chown memex:memex {d}"),
         format!("chown -R memex:memex {d}"),
         "chown root:memex /etc/memex/config.toml".to_string(),
@@ -1025,7 +1025,7 @@ fn apply_without_systemd_prints_the_command() {
     let outcome = apply::apply(&plan, &sys, &AssumeYes, EN).unwrap();
     assert_eq!(
         sys.commands(),
-        [format!("chmod 0750 {}", a.data_dir.display())],
+        [format!("chmod 0700 {}", a.data_dir.display())],
         "nothing but the data directory mode"
     );
     assert_eq!(outcome.healthy, None);

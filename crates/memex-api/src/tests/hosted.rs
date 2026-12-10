@@ -8,7 +8,7 @@ use std::time::Duration;
 
 /// Stands in for the e-mail provider and keeps what it was asked to send.
 #[derive(Clone, Default)]
-struct Mailbox(Arc<Mutex<Vec<Value>>>);
+pub(super) struct Mailbox(pub(super) Arc<Mutex<Vec<Value>>>);
 
 impl Mailbox {
     async fn serve(&self) -> String {
@@ -26,13 +26,13 @@ impl Mailbox {
         .await
     }
 
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
     /// Text of the next message for `to` after the first `seen` messages.
     /// Messages leave in the background, so this waits for it.
-    async fn next(&self, seen: usize, to: &str) -> String {
+    pub(super) async fn next(&self, seen: usize, to: &str) -> String {
         for _ in 0..200 {
             let found = self.0.lock().unwrap().iter().skip(seen).find(|m| m["to"][0] == to).cloned();
             if let Some(mail) = found {
@@ -44,7 +44,7 @@ impl Mailbox {
     }
 
     /// Lets background sends finish, then tells how many messages exist.
-    async fn settled(&self) -> usize {
+    pub(super) async fn settled(&self) -> usize {
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.count()
     }
@@ -62,8 +62,8 @@ async fn patch_settings(s: &Server, admin: &Client, body: Value) -> reqwest::Res
 }
 
 /// An instance that anyone can join, with its administrator and mailbox.
-async fn open_instance() -> (Server, Client, Mailbox) {
-    let s = server().await;
+pub(super) async fn open_instance() -> (Server, Client, Mailbox) {
+    let s = server_with(local_sinks()).await;
     let admin = s.admin().await;
     let mailbox = Mailbox::default();
     let api_base = mailbox.serve().await;
@@ -98,7 +98,7 @@ async fn login(s: &Server, email: &str, password: &str) -> (Client, reqwest::Res
 }
 
 /// Signs up, opens the confirmation link and signs in.
-async fn join(s: &Server, mailbox: &Mailbox, email: &str) -> Client {
+pub(super) async fn join(s: &Server, mailbox: &Mailbox, email: &str) -> Client {
     let seen = mailbox.count();
     let name = email.split('@').next().unwrap();
     let res = register(s, json!({"email": email, "name": name, "password": PW})).await;
@@ -121,7 +121,7 @@ async fn brain_names(s: &Server, c: &Client) -> Vec<String> {
     v["brains"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
 }
 
-async fn share(
+pub(super) async fn share(
     s: &Server,
     c: &Client,
     brain: &str,
@@ -207,11 +207,12 @@ async fn signing_up_takes_a_confirmed_address() {
     let seen = mailbox.count();
     assert_eq!(resend("nobody@example.test").await, StatusCode::NO_CONTENT);
     assert_eq!(mailbox.settled().await, seen);
-    // A mailbox cannot be flooded.
+    // A mailbox cannot be flooded: the sign-up itself counted as a
+    // message, like each "send it again", and so does signing up again.
     assert_eq!(resend("zoe@example.test").await, StatusCode::NO_CONTENT);
     let third = token_in(&mailbox.next(seen, "zoe@example.test").await, "verify-email");
-    assert_eq!(resend("zoe@example.test").await, StatusCode::NO_CONTENT);
     assert_eq!(resend("zoe@example.test").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(register(&s, body.clone()).await.status(), StatusCode::TOO_MANY_REQUESTS);
     let _ = (second, third);
     let seen = mailbox.settled().await;
     let last = {
@@ -232,6 +233,8 @@ async fn signing_up_takes_a_confirmed_address() {
     // Signing up again with that address answers the same and changes
     // nothing; only the address itself is told.
     let seen = mailbox.count();
+    // (An hour later: the mailbox may be written to again.)
+    s.state.verify_limiter.reset("zoe@example.test");
     let again = json!({"email": "zoe@example.test", "name": "Mallory", "password": "another-password"});
     assert_eq!(register(&s, again).await.status(), StatusCode::ACCEPTED);
     let told = mailbox.next(seen, "zoe@example.test").await;
@@ -421,7 +424,12 @@ async fn strangers_cannot_find_each_other() {
     let taken: Value = res.json().await.unwrap();
     assert_eq!(taken["pending_email"], "yan@example.test");
     assert_eq!(taken["user"]["email"], "zoe@example.test");
-    assert_eq!(mailbox.settled().await, seen, "the owner of the address is not bothered");
+    // The address the account still has is told that a change was asked
+    // for, in case its owner is not the one who asked.
+    let told = mailbox.next(seen, "zoe@example.test").await;
+    assert!(told.contains("yan@example.test") && !told.contains("/verify-email/"), "{told}");
+    assert_eq!(mailbox.settled().await, seen + 1, "the owner of the address is not bothered");
+    let seen = seen + 1;
 
     let res = change("zoe.new@example.test").await;
     let free: Value = res.json().await.unwrap();
@@ -955,8 +963,8 @@ async fn an_administrator_of_an_open_instance_does_not_see_other_brains() {
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(brain_names(&s, &admin).await, vec!["Operations"]);
 
-    // Closing registration applies at once: the role opens every brain
-    // again, and the consent given earlier reaches what it named.
+    // Closing registration gives nothing back: the brain was created
+    // while anyone could sign up, and stays out of the role's reach.
     let res = patch_settings(&s, &admin, json!({"registration": "closed"})).await;
     assert_eq!(res.status(), StatusCode::OK);
     // Open pages are told to read their lists again.
@@ -965,21 +973,51 @@ async fn an_administrator_of_an_open_instance_does_not_see_other_brains() {
         told |= event["type"] == "brains_changed";
     }
     assert!(told);
-    assert_eq!(brain_names(&s, &admin).await, vec!["Journal", "Operations"]);
+    assert_eq!(brain_names(&s, &admin).await, vec!["Operations"]);
     for path in &reads {
-        assert_eq!(status_of(&s, &admin, &format!("/brains/{b}{path}")).await, StatusCode::OK, "{path}");
+        assert_eq!(status_of(&s, &lin, &format!("/brains/{b}{path}")).await, StatusCode::OK, "{path}");
+        for name in [&b, &slug] {
+            let res = admin.get(s.api(&format!("/brains/{name}{path}"))).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
-    assert_eq!(status_of(&s, &admin, &format!("/sync/{b}/snapshot")).await, StatusCode::OK);
+    for path in &sync {
+        assert_eq!(status_of(&s, &admin, &format!("/sync/{b}{path}")).await, StatusCode::NOT_FOUND, "{path}");
+    }
+    let res = admin.put(format!("{brain_url}/files/new.md")).body("new").send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let result = mcp(token.clone(), "read_note", json!({"brain": b, "path": "Private/secret.md"})).await;
+    assert_eq!(result["isError"], true);
+    s.put(&lin, &b, "Private/secret.md", "# Secret\n\nzebra, once more").await;
+    assert!(next_event(&mut admin_ws).await.is_none());
+    // The audit log keeps saying that something happened, not where.
     let v: Value = admin.get(s.api("/admin/audit")).send().await.unwrap().json().await.unwrap();
-    assert!(v.to_string().contains(&slug));
+    assert!(!v.to_string().contains(&slug) && !v.to_string().contains("nobody@example.test"), "{v}");
     assert!(v["entries"].as_array().unwrap().iter().any(|e| e["detail"] == "registration=closed"));
     let me: Value = admin.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
     assert_eq!(me["brains_private"], false);
-    assert_eq!(
-        admin.post(s.api(&format!("/users/{lin_id}/reset-link"))).send().await.unwrap().status(),
-        StatusCode::OK
-    );
-    // …and opening it again closes them, with no migration.
+    // Nor is the account that owns it handed over: a reset link would
+    // open the brain all the same.
+    let res = admin.post(s.api(&format!("/users/{lin_id}/reset-link"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(code_of(res).await, "error-reset-link-private");
+
+    // What the role shows of such a brain: its name and whose it is.
+    let v: Value = admin.get(s.api("/admin/brains")).send().await.unwrap().json().await.unwrap();
+    let listed = v["brains"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{v}");
+    let journal = listed.iter().find(|x| x["name"] == "Journal").unwrap();
+    assert_eq!(journal["private"], true);
+    assert_eq!(journal["id"], b.as_str());
+    assert_eq!(journal["owners"].as_array().unwrap().len(), 1);
+    assert_eq!(journal["owners"][0]["email"], "lin@example.test");
+    let mut keys: Vec<&String> = journal.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["id", "name", "owners", "private"]);
+    assert!(!v.to_string().contains("secret") && !v.to_string().contains(&slug), "{v}");
+    assert_eq!(status_of(&s, &lin, "/admin/brains").await, StatusCode::FORBIDDEN);
+
+    // Opening it again changes nothing either.
     let res = patch_settings(&s, &admin, json!({"registration": "open"})).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(brain_names(&s, &admin).await, vec!["Operations"]);
@@ -1060,4 +1098,254 @@ async fn a_closed_instance_keeps_the_brains_of_a_deleted_account() {
     );
     assert_eq!(brain_names(&s, &admin).await, vec!["Journal"]);
     assert_eq!(status_of(&s, &admin, &format!("/brains/{b}/files/note.md")).await, StatusCode::OK);
+}
+
+/// M1: someone signs up with an address they do not read, after its owner
+/// did. The owner's link still confirms what the owner typed, and what the
+/// other person typed never reaches the account.
+#[tokio::test]
+async fn signing_up_again_does_not_replace_a_pending_password() {
+    let (s, _admin, mailbox) = open_instance().await;
+    let ada = json!({"email": "ada@example.test", "name": "Ada", "password": PW});
+    assert_eq!(register(&s, ada).await.status(), StatusCode::ACCEPTED);
+    let own = token_in(&mailbox.next(0, "ada@example.test").await, "verify-email");
+    let seen = mailbox.count();
+    let mallory = json!({"email": "ada@example.test", "name": "Mallory", "password": "mallory-s-password"});
+    assert_eq!(register(&s, mallory).await.status(), StatusCode::ACCEPTED);
+    let other = token_in(&mailbox.next(seen, "ada@example.test").await, "verify-email");
+    assert_ne!(own, other);
+
+    let verify = |token: String| {
+        let req = client().post(s.api(&format!("/auth/verify/{token}")));
+        async move { req.send().await.unwrap().status() }
+    };
+    // The link is a page with a button: fetching it confirms nothing.
+    let page = client().get(format!("{}/verify-email/{own}", s.url)).send().await.unwrap();
+    assert_ne!(page.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let (_, res) = login(&s, "ada@example.test", PW).await;
+    assert_ne!(res.status(), StatusCode::OK, "still waiting for the button");
+    let (_, res) = login(&s, "ada@example.test", "mallory-s-password").await;
+    assert_eq!(code_of(res).await, "error-email-unverified", "no password opens a pending account");
+
+    assert_eq!(verify(own).await, StatusCode::OK);
+    let (_, res) = login(&s, "ada@example.test", PW).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let (_, res) = login(&s, "ada@example.test", "mallory-s-password").await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(verify(other).await, StatusCode::NOT_FOUND, "the other link died");
+    let (_, res) = login(&s, "ada@example.test", PW).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// H1: a member of an open instance invites "a guest" and accepts the
+/// invitation themself with someone else's address.
+#[tokio::test]
+async fn an_invitation_does_not_vouch_for_an_address_on_an_open_instance() {
+    let (s, _admin, mailbox) = open_instance().await;
+    let zoe = join(&s, &mailbox, "zoe@example.test").await;
+    let yan = join(&s, &mailbox, "yan@example.test").await;
+    let bait = s.brain(&zoe, "Bait").await;
+    let board = s.brain(&yan, "Board").await;
+    let v: Value = zoe
+        .post(s.api("/invitations"))
+        .json(&json!({
+            "role": "guest", "max_uses": 5,
+            "grants": [{"brain_id": bait, "path": "", "level": "read"}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let accept = |email: &str| {
+        let body = json!({"email": email, "name": "Not The Ceo", "password": "zoe-s-other-password"});
+        let req = client().post(s.api(&format!("/invite/{token}"))).json(&body);
+        async move { req.send().await.unwrap() }
+    };
+
+    let seen = mailbox.count();
+    let fresh = accept("ceo@example.test").await;
+    assert_eq!(fresh.status(), StatusCode::ACCEPTED);
+    assert!(fresh.headers().get("set-cookie").is_none(), "nobody is signed in");
+    let fresh_headers = fresh.headers().len();
+    let fresh: Value = fresh.json().await.unwrap();
+    assert_eq!(fresh, json!({"pending_email": "ceo@example.test"}));
+    let link = token_in(&mailbox.next(seen, "ceo@example.test").await, "verify-email");
+
+    // An address that has an account: the same answer, where there used
+    // to be "409 already used". Only that address is told.
+    let seen = mailbox.count();
+    let known = accept("yan@example.test").await;
+    assert_eq!((known.status(), known.headers().len()), (StatusCode::ACCEPTED, fresh_headers));
+    assert!(known.headers().get("set-cookie").is_none());
+    let known: Value = known.json().await.unwrap();
+    assert_eq!(known, json!({"pending_email": "yan@example.test"}));
+    let told = mailbox.next(seen, "yan@example.test").await;
+    assert!(told.contains("/login") && !told.contains("/verify-email/"), "{told}");
+    let (_, res) = login(&s, "yan@example.test", PW).await;
+    assert_eq!(res.status(), StatusCode::OK, "nothing changed for that account");
+
+    // What the author of the invitation can see does not tell either: a
+    // use was counted both times, and nobody joined her brain.
+    let v: Value = zoe.get(s.api("/invitations")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["invitations"][0]["uses"], 2, "{v}");
+    let v: Value =
+        zoe.get(s.api(&format!("/brains/{bait}/grants"))).send().await.unwrap().json().await.unwrap();
+    assert!(!v.to_string().contains("ceo@example.test"), "{v}");
+
+    // The account cannot be used, and a folder shared with the address by
+    // someone else does not reach it: the share waits for a confirmation.
+    let (_, res) = login(&s, "ceo@example.test", "zoe-s-other-password").await;
+    assert_eq!(code_of(res).await, "error-email-unverified");
+    assert_eq!(
+        share(&s, &yan, &board, "", "ceo@example.test", "read").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let v: Value =
+        yan.get(s.api(&format!("/brains/{board}/shares"))).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["shares"].as_array().unwrap().len(), 1, "{v}");
+    let v: Value =
+        yan.get(s.api(&format!("/brains/{board}/grants"))).send().await.unwrap().json().await.unwrap();
+    assert!(!v.to_string().contains("ceo@example.test"), "{v}");
+    let ceo = s.state.svc.store.get_user_by_email("ceo@example.test").unwrap().unwrap().0;
+    assert!(s.state.svc.store.user_grants(&board, &ceo.id).unwrap().is_empty());
+    assert!(s.state.svc.store.user_grants(&bait, &ceo.id).unwrap().is_empty());
+
+    // Only whoever reads the mailbox makes the account real; the grants
+    // of the invitation and the waiting share arrive then.
+    let res = client().post(s.api(&format!("/auth/verify/{link}"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let (ceo, res) = login(&s, "ceo@example.test", "zoe-s-other-password").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut names = brain_names(&s, &ceo).await;
+    names.sort();
+    assert_eq!(names, vec!["Bait", "Board"]);
+}
+
+/// The link the server sends to the address of an invitation is not the
+/// one its author is shown, and only that one proves the address.
+#[tokio::test]
+async fn the_mailed_invitation_link_proves_its_address() {
+    let (s, _admin, mailbox) = open_instance().await;
+    let zoe = join(&s, &mailbox, "zoe@example.test").await;
+    let seen = mailbox.count();
+    let v: Value = zoe
+        .post(s.api("/invitations"))
+        .json(&json!({"role": "guest", "email": "Lin@Example.test", "send": true, "max_uses": 3}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["sent"], true, "{v}");
+    let shown = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let mailed = token_in(&mailbox.next(seen, "lin@example.test").await, "invite");
+    assert_ne!(shown, mailed, "the author never sees the link that proves the address");
+    assert!(!v.to_string().contains(&mailed), "{v}");
+    let peek: Value =
+        client().get(s.api(&format!("/invite/{mailed}"))).send().await.unwrap().json().await.unwrap();
+    assert_eq!(peek["email"], "lin@example.test");
+
+    let accept = |token: &str, email: &str| {
+        let body = json!({"email": email, "name": "Lin", "password": PW});
+        let req = client().post(s.api(&format!("/invite/{token}"))).json(&body);
+        async move { req.send().await.unwrap() }
+    };
+    // The author's own link and the right address: not a proof.
+    let seen = mailbox.count();
+    assert_eq!(accept(&shown, "lin@example.test").await.status(), StatusCode::ACCEPTED);
+    let pending = token_in(&mailbox.next(seen, "lin@example.test").await, "verify-email");
+    let (_, res) = login(&s, "lin@example.test", PW).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // The mailed link with another address: no proof for that address.
+    assert_eq!(accept(&mailed, "ceo@example.test").await.status(), StatusCode::ACCEPTED);
+    let (_, res) = login(&s, "ceo@example.test", PW).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // Lin confirms, then the mailed link would find the address taken.
+    let res = client().post(s.api(&format!("/auth/verify/{pending}"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // A second invitation, accepted with the link from the mailbox and
+    // the address it was sent to: signed in at once.
+    let seen = mailbox.count();
+    let res = zoe
+        .post(s.api("/invitations"))
+        .json(&json!({"role": "guest", "email": "kim@example.test", "send": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mailed = token_in(&mailbox.next(seen, "kim@example.test").await, "invite");
+    let kim = client();
+    let res = kim
+        .post(s.api(&format!("/invite/{mailed}")))
+        .json(&json!({"email": "kim@example.test", "name": "Kim", "password": PW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let me: Value = kim.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        (me["user"]["email"].as_str(), me["user"]["role"].as_str()),
+        (Some("kim@example.test"), Some("guest"))
+    );
+}
+
+/// M2: the address an account has is told when a change is asked for and
+/// when it happens, and a new password cancels a change that was pending.
+#[tokio::test]
+async fn the_old_address_hears_of_a_change_and_a_new_password_cancels_it() {
+    let (s, _admin, mailbox) = open_instance().await;
+    let zoe = join(&s, &mailbox, "zoe@example.test").await;
+    let change = |c: &Client, email: &str, password: &str| {
+        let req = c.patch(s.api("/me")).json(&json!({"email": email, "current_password": password}));
+        async move { req.send().await.unwrap().status() }
+    };
+    // Someone who knows the password asks for the address to change.
+    let seen = mailbox.count();
+    assert_eq!(change(&zoe, "mallory@example.test", PW).await, StatusCode::OK);
+    let warned = mailbox.next(seen, "zoe@example.test").await;
+    assert!(warned.contains("mallory@example.test") && !warned.contains("/verify-email/"), "{warned}");
+    let link = token_in(&mailbox.next(seen, "mallory@example.test").await, "verify-email");
+
+    // Zoe resets her password from the link sent to her address.
+    let seen = mailbox.count();
+    let res = client()
+        .post(s.api("/password-reset"))
+        .json(&json!({"email": "zoe@example.test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let reset = token_in(&mailbox.next(seen, "zoe@example.test").await, "reset-password");
+    let zoe = client();
+    let res = zoe
+        .post(s.api(&format!("/password-reset/{reset}")))
+        .json(&json!({"password": "zoe-s-new-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // The change asked with the old password is dead.
+    let res = client().post(s.api(&format!("/auth/verify/{link}"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let me: Value = zoe.get(s.api("/me")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["user"]["email"], "zoe@example.test");
+    assert!(me["pending_email"].is_null(), "{me}");
+
+    // A change she makes herself: the old address hears of it twice, when
+    // it is asked for and when it is done.
+    let seen = mailbox.count();
+    assert_eq!(change(&zoe, "zoe.new@example.test", "zoe-s-new-password").await, StatusCode::OK);
+    let asked = mailbox.next(seen, "zoe@example.test").await;
+    let link = token_in(&mailbox.next(seen, "zoe.new@example.test").await, "verify-email");
+    let seen = mailbox.settled().await;
+    let res = client().post(s.api(&format!("/auth/verify/{link}"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let done = mailbox.next(seen, "zoe@example.test").await;
+    assert!(done.contains("zoe.new@example.test") && done != asked, "{done}");
 }

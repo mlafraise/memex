@@ -24,6 +24,13 @@ use tokio::sync::{broadcast, mpsc};
 const SOCKET_QUEUE: usize = 256;
 /// Brains whose audience is remembered.
 const AUDIENCE_CACHE: usize = 4096;
+/// Event streams one user may hold at a time, all devices and tabs
+/// together. Each costs a task, a queue and a credential check every 25
+/// seconds, so one account must not be able to open them without end; the
+/// bound is far above what a person uses (a few devices, a few tabs each).
+pub const MAX_SOCKETS_PER_USER: usize = 32;
+/// Event streams of the whole instance.
+pub const MAX_SOCKETS: usize = 4096;
 
 #[derive(Default)]
 pub struct EventHub {
@@ -41,6 +48,45 @@ struct Inner {
 struct Sockets {
     next_id: u64,
     by_user: HashMap<String, Vec<Socket>>,
+    /// Seats taken, per user and in all (see [`Seat`]).
+    seats: HashMap<String, usize>,
+    seated: usize,
+}
+
+/// Why a new event stream is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Full {
+    /// The user holds [`MAX_SOCKETS_PER_USER`] streams already.
+    User,
+    /// The instance holds [`MAX_SOCKETS`] streams already.
+    Instance,
+}
+
+/// The right to one event stream, counted against the bounds from the
+/// moment it is taken (the handshake) to the moment it is dropped (the end
+/// of the stream, or a handshake that never completed).
+///
+/// The newest stream is the one refused, never an older one closed to make
+/// room: a stream that works is not disturbed by what the same account
+/// opens elsewhere, and nobody can use the bound to cut someone's stream.
+/// Streams whose other end is gone do not hold their seat for long: a
+/// socket that stops answering pings is closed (see `routes::events`).
+pub struct Seat {
+    hub: Arc<Inner>,
+    user_id: String,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut sockets = self.hub.sockets();
+        sockets.seated = sockets.seated.saturating_sub(1);
+        if let Some(count) = sockets.seats.get_mut(&self.user_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sockets.seats.remove(&self.user_id);
+            }
+        }
+    }
 }
 
 struct Socket {
@@ -56,6 +102,8 @@ pub struct Subscription {
     id: u64,
     queue: mpsc::Receiver<Arc<Event>>,
     overflowed: Arc<AtomicBool>,
+    /// Given back when the subscription ends.
+    _seat: Seat,
 }
 
 /// What a socket finds next in its queue.
@@ -132,9 +180,25 @@ impl Inner {
 }
 
 impl EventHub {
-    /// Subscribes a socket of `user_id`. Must be called from the runtime
+    /// Takes a seat for one more event stream of `user_id`, or says which
+    /// bound is reached.
+    pub fn seat(&self, user_id: &str) -> Result<Seat, Full> {
+        let mut sockets = self.inner.sockets();
+        if sockets.seats.get(user_id).copied().unwrap_or(0) >= MAX_SOCKETS_PER_USER {
+            return Err(Full::User);
+        }
+        if sockets.seated >= MAX_SOCKETS {
+            return Err(Full::Instance);
+        }
+        sockets.seated += 1;
+        *sockets.seats.entry(user_id.to_string()).or_default() += 1;
+        Ok(Seat { hub: self.inner.clone(), user_id: user_id.to_string() })
+    }
+
+    /// Subscribes the socket holding `seat`. Must be called from the runtime
     /// that serves the socket: the first call starts the routing task on it.
-    pub fn subscribe(&self, svc: &Arc<Service>, user_id: &str) -> Subscription {
+    pub fn subscribe(&self, svc: &Arc<Service>, seat: Seat) -> Subscription {
+        let user_id = seat.user_id.as_str();
         let (queue, receiver) = mpsc::channel(SOCKET_QUEUE);
         let overflowed = Arc::new(AtomicBool::new(false));
         let id = {
@@ -159,6 +223,7 @@ impl EventHub {
             id,
             queue: receiver,
             overflowed,
+            _seat: seat,
         }
     }
 
@@ -245,7 +310,35 @@ mod tests {
         hub.inner.routing.store(true, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
         let svc = Arc::new(Service::open(dir.path()).unwrap());
-        hub.subscribe(&svc, user)
+        hub.subscribe(&svc, hub.seat(user).unwrap())
+    }
+
+    #[tokio::test]
+    async fn streams_are_bounded_per_user_and_for_the_instance() {
+        let hub = EventHub::default();
+        let mut held: Vec<Subscription> = (0..MAX_SOCKETS_PER_USER).map(|_| subscribe(&hub, "ann")).collect();
+        // The newest is refused; the ones in place are untouched.
+        assert_eq!(hub.seat("ann").err(), Some(Full::User));
+        assert_eq!(hub.len(), MAX_SOCKETS_PER_USER);
+        // Someone else is not concerned.
+        let bob = hub.seat("bob").unwrap();
+        // A stream that ends, or a handshake that never completes, gives
+        // its seat back.
+        held.pop();
+        let again = hub.seat("ann").unwrap();
+        assert_eq!(hub.seat("ann").err(), Some(Full::User));
+        drop(again);
+        drop(bob);
+        drop(held);
+        assert!(hub.inner.is_empty());
+        assert_eq!(hub.inner.sockets().seated, 0);
+        assert!(hub.inner.sockets().seats.is_empty());
+
+        // The instance as a whole: many users, each under their own bound.
+        let seats: Vec<Seat> = (0..MAX_SOCKETS).map(|n| hub.seat(&format!("user-{n}")).unwrap()).collect();
+        assert_eq!(hub.seat("one-more").err(), Some(Full::Instance));
+        drop(seats);
+        assert!(hub.seat("one-more").is_ok());
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 //! Brains, files, grants, search and graph.
 
 use crate::error::{invalid, rate_limited, ApiError, ApiResult};
-use crate::extract::Caller;
+use crate::extract::{Caller, Peer};
 use crate::notifier::params;
 use crate::state::AppState;
 use axum::body::{Body, Bytes};
@@ -585,6 +585,7 @@ struct GrantBody {
 async fn set_grant(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Peer,
     caller: Caller,
     Path(brain): Path<String>,
     Json(b): Json<GrantBody>,
@@ -593,7 +594,8 @@ async fn set_grant(
     let (path, level) = (b.path.clone(), b.level);
     let Some(user_id) = b.user_id else {
         let email = b.email.ok_or_else(|| invalid("user_id or email is required"))?;
-        return share_by_email(state, headers, caller, brain, path, email, level).await;
+        let from = state.client_ip(&headers, peer.0);
+        return share_by_email(state, headers, from, caller, brain, path, email, level).await;
     };
     let (encrypted, brain_name, target) = state
         .run(move |svc| {
@@ -627,9 +629,17 @@ async fn set_grant(
 /// one, the folder appears for that person; without, the share waits and
 /// the address is invited to sign up. Either way they are told by e-mail,
 /// in the background so that timing says nothing either.
+///
+/// A message to an address without an account goes to someone who asked
+/// nothing of this instance: besides the limit of the account that
+/// shares, such messages are counted per client address (`from`) and for
+/// the whole instance. Over either count the share is still recorded and
+/// the answer is the same; only the message is not sent.
+#[allow(clippy::too_many_arguments)]
 async fn share_by_email(
     state: AppState,
     headers: HeaderMap,
+    from: String,
     caller: Caller,
     brain: String,
     path: String,
@@ -665,6 +675,10 @@ async fn share_by_email(
                 state.notify_user(&target, memex_notify::Event::AccessGranted, params(&p)).await;
             }
             Shared::Pending { email } => {
+                if !state.may_mail_stranger(&from) {
+                    tracing::warn!("share invitation not sent: too many messages to unknown addresses");
+                    return;
+                }
                 let url = format!("{base}/signup?email={}", query_value(&email));
                 p.push(("url", &url));
                 state

@@ -66,7 +66,7 @@ status=0
 for lang in $LANGS; do
   work="$(mktemp -d "${TMPDIR:-/tmp}/memex-e2e-desktop-XXXXXX")"
   port="$(free_port)"
-  printf 'data_dir = "%s/data"\nlisten = "127.0.0.1:%s"\n' "$work" "$port" > "$work/config.toml"
+  printf 'data_dir = "%s/data"\nlisten = "127.0.0.1:%s"\nnotify_allow_private = true\n' "$work" "$port" > "$work/config.toml"
   "$SERVER" serve --config "$work/config.toml" > "$work/server.log" 2>&1 &
   server_pid=$!
   # The test server is plain HTTP on loopback, hence --allow-insecure. It

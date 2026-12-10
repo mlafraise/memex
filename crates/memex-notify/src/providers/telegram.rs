@@ -1,6 +1,7 @@
 //! Telegram messages through the [Bot API](https://core.telegram.org/bots/api).
 
 use crate::config::Fields;
+use crate::outgoing::Policy;
 use crate::{http, validate_address, AddressKind, Channel, FieldSpec, Message, NotifyError, ProviderSpec};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -19,13 +20,13 @@ pub const SPEC: ProviderSpec = ProviderSpec {
 };
 
 struct Telegram {
-    client: reqwest::Client,
     /// `{api_base}/bot<token>/sendMessage`. Contains the token: never log it.
-    endpoint: String,
+    endpoint: url::Url,
+    policy: Policy,
 }
 
 /// Builds the channel from its JSON configuration.
-pub fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+pub fn build(config: &Value, policy: Policy) -> Result<Box<dyn Channel>, NotifyError> {
     let fields = Fields::new(&SPEC, config)?;
     let token = fields.require("bot_token")?;
     // Tokens look like `123456:ABC-DEF_ghi`. The token becomes a path
@@ -39,10 +40,9 @@ pub fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
     if !well_formed {
         return Err(NotifyError::Config("`bot_token` does not look like a Telegram bot token".into()));
     }
-    Ok(Box::new(Telegram {
-        client: http::client()?,
-        endpoint: format!("{}/bot{token}/sendMessage", fields.base_url("api_base", DEFAULT_API_BASE)?),
-    }))
+    let base = fields.base_url("api_base", DEFAULT_API_BASE, policy)?;
+    let endpoint = http::destination("api_base", &format!("{base}/bot{token}/sendMessage"), policy)?;
+    Ok(Box::new(Telegram { endpoint, policy }))
 }
 
 #[async_trait]
@@ -58,14 +58,21 @@ impl Channel for Telegram {
             "text": message.plain(),
             "disable_web_page_preview": true,
         });
-        http::execute(self.client.post(&self.endpoint).json(&body)).await
+        http::post(&self.endpoint, self.policy, |request| request.json(&body)).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::OPEN;
     use crate::test_support::{sample_message, MockServer};
+
+    /// Tests talk to a server on this machine, as an operator who allowed
+    /// private destinations would.
+    fn build(config: &Value) -> Result<Box<dyn Channel>, NotifyError> {
+        super::build(config, OPEN)
+    }
 
     const TOKEN: &str = "123456:ABC-DEF_ghi";
 

@@ -66,43 +66,49 @@ fn prose_lines(body: &str) -> Vec<&str> {
 }
 
 /// Replaces inline code spans (backtick runs of matching length) with spaces.
+///
+/// One pass finds the runs of backticks, a second one pairs each run with
+/// the next run of the same length: the time taken grows with the length
+/// of the line, not with the number of runs that never close.
 fn blank_inline_code(line: &str) -> String {
     if !line.contains('`') {
         return line.to_string();
     }
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    // Every run of backticks: `(start, length)`.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
-    let mut copied = 0;
     while i < bytes.len() {
         if bytes[i] != b'`' {
             i += 1;
             continue;
         }
         let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-        // Look for a closing run of exactly the same length.
-        let mut j = i + run;
-        let mut close = None;
-        while j < bytes.len() {
-            if bytes[j] == b'`' {
-                let r = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                if r == run {
-                    close = Some(j + r);
-                    break;
-                }
-                j += r;
-            } else {
-                j += 1;
-            }
+        runs.push((i, run));
+        i += run;
+    }
+    // For each run, the next run of exactly the same length, if any.
+    const NONE: usize = usize::MAX;
+    let mut closing = vec![NONE; runs.len()];
+    let mut next_of_length: HashMap<usize, usize> = HashMap::new();
+    for (index, &(_, run)) in runs.iter().enumerate().rev() {
+        if let Some(later) = next_of_length.insert(run, index) {
+            closing[index] = later;
         }
-        match close {
-            Some(end) => {
-                out.push_str(&line[copied..i]);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < runs.len() {
+        match closing[index] {
+            NONE => index += 1,
+            close => {
+                let (start, (close_start, close_len)) = (runs[index].0, runs[close]);
+                out.push_str(&line[copied..start]);
                 out.push(' ');
-                copied = end;
-                i = end;
+                copied = close_start + close_len;
+                index = close + 1;
             }
-            None => i += run,
         }
     }
     out.push_str(&line[copied..]);
@@ -202,29 +208,101 @@ fn markdown_target(dest: &str) -> Option<String> {
     (!decoded.is_empty()).then(|| decoded.to_string())
 }
 
+/// Remembers where a pattern next occurs in a line.
+///
+/// Link parsing asks "where is the next `]]` (or `)`, or `>`) from here?"
+/// at many positions of the same line. Searching the rest of the line each
+/// time makes a line of openers that never close cost the square of its
+/// length. Here each stretch of the line is searched once: the stretch
+/// known to hold no occurrence is kept, and extended rather than read again.
+struct Next<'a> {
+    line: &'a [u8],
+    pattern: &'static [u8],
+    /// No occurrence starts in `clear_from..clear_to`.
+    clear_from: usize,
+    clear_to: usize,
+    /// True when an occurrence starts at `clear_to`; otherwise `clear_to`
+    /// is the end of the line.
+    found: bool,
+    searched: bool,
+}
+
+fn find_bytes(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
+    haystack.windows(pattern.len()).position(|window| window == pattern)
+}
+
+impl<'a> Next<'a> {
+    fn new(line: &'a str, pattern: &'static str) -> Self {
+        Next {
+            line: line.as_bytes(),
+            pattern: pattern.as_bytes(),
+            clear_from: 0,
+            clear_to: 0,
+            found: false,
+            searched: false,
+        }
+    }
+
+    /// Byte offset of the first occurrence starting at or after `from`.
+    fn at_or_after(&mut self, from: usize) -> Option<usize> {
+        if from > self.line.len() {
+            return None;
+        }
+        if self.searched && from <= self.clear_to {
+            if from < self.clear_from {
+                // Only the stretch before what is known needs a look. An
+                // occurrence may begin there and end past it.
+                let end = (self.clear_from + self.pattern.len() - 1).min(self.line.len());
+                if let Some(at) = find_bytes(&self.line[from..end], self.pattern) {
+                    return Some(from + at);
+                }
+                self.clear_from = from;
+            }
+            return self.found.then_some(self.clear_to);
+        }
+        let at = find_bytes(&self.line[from..], self.pattern).map(|at| from + at);
+        self.searched = true;
+        self.clear_from = from;
+        self.clear_to = at.unwrap_or(self.line.len());
+        self.found = at.is_some();
+        at
+    }
+}
+
+/// Deepest nesting of parentheses read in a link destination. Beyond it the
+/// text is not a link (CommonMark parsers set the same kind of bound), and
+/// the bound is what keeps a line of `](` from being read once per `](`.
+const MAX_PAREN_DEPTH: usize = 32;
+
+/// Where the characters that end a destination next occur.
+struct Closers<'a> {
+    paren: Next<'a>,
+    angle: Next<'a>,
+}
+
 /// Parses a Markdown link destination starting right after `](`.
 /// Returns the raw destination and the byte offset just past the closing `)`.
-fn parse_destination(line: &str, start: usize) -> Option<(&str, usize)> {
+fn parse_destination<'a>(line: &'a str, start: usize, closers: &mut Closers) -> Option<(&'a str, usize)> {
     let rest = &line[start..];
     let lead = rest.len() - rest.trim_start().len();
     let s = &rest[lead..];
     let base = start + lead;
-    if let Some(angled) = s.strip_prefix('<') {
-        let close = angled.find('>')?;
-        let after = 1 + close + 1;
-        let paren = s[after..].find(')')?;
-        return Some((&angled[..close], base + after + paren + 1));
+    if s.starts_with('<') {
+        let close = closers.angle.at_or_after(base + 1)?;
+        let paren = closers.paren.at_or_after(close + 1)?;
+        return Some((&line[base + 1..close], paren + 1));
     }
     let mut depth = 0usize;
     for (i, c) in s.char_indices() {
         match c {
+            '(' if depth == MAX_PAREN_DEPTH => return None,
             '(' => depth += 1,
             ')' if depth == 0 => return Some((&s[..i], base + i + 1)),
             ')' => depth -= 1,
             c if c.is_whitespace() => {
                 // Optional link title follows: `(dest "title")`.
-                let paren = s[i..].find(')')?;
-                return Some((&s[..i], base + i + paren + 1));
+                let paren = closers.paren.at_or_after(base + i)?;
+                return Some((&s[..i], paren + 1));
             }
             _ => {}
         }
@@ -233,21 +311,38 @@ fn parse_destination(line: &str, start: usize) -> Option<(&str, usize)> {
 }
 
 /// Finds wiki links and Markdown links in one line (inline code already blanked).
+///
+/// One pass: the time taken grows with the length of the line, whatever it
+/// holds (see [`Next`] and [`MAX_PAREN_DEPTH`]).
 fn find_links(line: &str) -> Vec<LinkSpan> {
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     let mut seen_open = false;
+    let mut wiki_close = Next::new(line, "]]");
+    let mut closers = Closers { paren: Next::new(line, ")"), angle: Next::new(line, ">") };
+    // For the `]]` at `.0`: the last `[[` before it that starts at or after
+    // `.1`, where the search for it began.
+    let mut last_open: Option<(usize, usize, Option<usize>)> = None;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'[' => {
                 seen_open = true;
                 if bytes.get(i + 1) == Some(&b'[') {
-                    if let Some(rel) = line[i + 2..].find("]]") {
-                        let inner = &line[i + 2..i + 2 + rel];
-                        if !inner.contains("[[") {
-                            let end = i + 2 + rel + 2;
-                            spans.push(LinkSpan { start: i, end, target: wiki_target(inner) });
+                    if let Some(close) = wiki_close.at_or_after(i + 2) {
+                        // A link holds no other opener: `[[a [[b]]` links to b.
+                        let nested = match last_open {
+                            Some((at, from, nested)) if at == close && from <= i + 2 => nested,
+                            _ => {
+                                let nested =
+                                    find_last_bytes(&bytes[i + 2..close], b"[[").map(|at| i + 2 + at);
+                                last_open = Some((close, i + 2, nested));
+                                nested
+                            }
+                        };
+                        if nested.is_none_or(|at| at < i + 2) {
+                            let end = close + 2;
+                            spans.push(LinkSpan { start: i, end, target: wiki_target(&line[i + 2..close]) });
                             i = end;
                             continue;
                         }
@@ -255,7 +350,7 @@ fn find_links(line: &str) -> Vec<LinkSpan> {
                 }
             }
             b']' if seen_open && bytes.get(i + 1) == Some(&b'(') => {
-                if let Some((dest, end)) = parse_destination(line, i + 2) {
+                if let Some((dest, end)) = parse_destination(line, i + 2, &mut closers) {
                     spans.push(LinkSpan { start: i + 1, end, target: markdown_target(dest) });
                     i = end;
                     continue;
@@ -266,6 +361,10 @@ fn find_links(line: &str) -> Vec<LinkSpan> {
         i += 1;
     }
     spans
+}
+
+fn find_last_bytes(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
+    haystack.windows(pattern.len()).rposition(|window| window == pattern)
 }
 
 /// Raw link targets of a note, deduplicated, in order of appearance.
@@ -280,8 +379,15 @@ fn find_links(line: &str) -> Vec<LinkSpan> {
 /// Ignored: external URLs (anything with a scheme such as `http:`, `mailto:`,
 /// `obsidian:`), pure-anchor links (`#x`), anything inside fenced code blocks
 /// or inline code spans, and empty targets.
+///
+/// Bounded, because callers run this while they hold the lock of a brain
+/// and store one row per target: only the first [`LINKS_MAX_BYTES`] of the
+/// note are read (the same part of a note that full-text search indexes),
+/// and at most [`LINKS_MAX_TARGETS`] targets are returned. A note beyond
+/// either bound is stored, versioned and synced whole like any other; its
+/// links past the bound are simply not in the graph.
 pub fn extract_links(markdown: &str) -> Vec<String> {
-    let (_, body) = split_front_matter(markdown);
+    let (_, body) = split_front_matter(first_lines(markdown, LINKS_MAX_BYTES));
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for line in prose_lines(body) {
@@ -293,11 +399,36 @@ pub fn extract_links(markdown: &str) -> Vec<String> {
             if let Some(target) = span.target {
                 if seen.insert(target.clone()) {
                     out.push(target);
+                    if out.len() == LINKS_MAX_TARGETS {
+                        return out;
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// How much of a note [`extract_links`] reads, in bytes.
+pub const LINKS_MAX_BYTES: usize = crate::MAX_BODY_BYTES;
+
+/// How many link targets [`extract_links`] returns for one note.
+pub const LINKS_MAX_TARGETS: usize = 10_000;
+
+/// The start of `text`, at most `max_bytes` long, cut after a whole line
+/// when there is one (so that no link is cut in two).
+fn first_lines(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text[..end].rfind('\n') {
+        Some(line_end) => &text[..=line_end],
+        None => &text[..end],
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -342,12 +473,18 @@ pub fn extract_tags(markdown: &str) -> Vec<String> {
         if !line.contains('#') {
             continue;
         }
-        let mut line = blank_inline_code(line);
+        let blanked = blank_inline_code(line);
         // Mask links so `[[Note#heading]]` and `(page.md#frag)` never count.
-        let spans = find_links(&line);
-        for span in spans.iter().rev() {
-            line.replace_range(span.start..span.end, " ");
+        // Built in one go: replacing in place moves the rest of the line
+        // once per link.
+        let mut line = String::with_capacity(blanked.len());
+        let mut copied = 0;
+        for span in find_links(&blanked) {
+            line.push_str(&blanked[copied..span.start]);
+            line.push(' ');
+            copied = span.end;
         }
+        line.push_str(&blanked[copied..]);
         let mut prev: Option<char> = None;
         let mut iter = line.char_indices().peekable();
         while let Some((i, c)) = iter.next() {
@@ -976,5 +1113,184 @@ https://example.com/page#fragment [x](note.md#frag) [[Note#heading]] [[Other #no
             resolved,
             [Some("Clients/Garage Dupont/brief.md".to_string()), Some("img/logo.png".to_string()), None]
         );
+    }
+
+    /// The link parser as it was written first: it searches the rest of the
+    /// line again from every opener. Slow on hostile lines, and the
+    /// reference for what the one-pass parser must find.
+    fn reference_find_links(line: &str) -> Vec<(usize, usize, Option<String>)> {
+        fn destination(line: &str, start: usize) -> Option<(&str, usize)> {
+            let rest = &line[start..];
+            let lead = rest.len() - rest.trim_start().len();
+            let s = &rest[lead..];
+            let base = start + lead;
+            if let Some(angled) = s.strip_prefix('<') {
+                let close = angled.find('>')?;
+                let after = 1 + close + 1;
+                let paren = s[after..].find(')')?;
+                return Some((&angled[..close], base + after + paren + 1));
+            }
+            let mut depth = 0usize;
+            for (i, c) in s.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => return Some((&s[..i], base + i + 1)),
+                    ')' => depth -= 1,
+                    c if c.is_whitespace() => {
+                        let paren = s[i..].find(')')?;
+                        return Some((&s[..i], base + i + paren + 1));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let bytes = line.as_bytes();
+        let mut spans = Vec::new();
+        let mut seen_open = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'[' => {
+                    seen_open = true;
+                    if bytes.get(i + 1) == Some(&b'[') {
+                        if let Some(rel) = line[i + 2..].find("]]") {
+                            let inner = &line[i + 2..i + 2 + rel];
+                            if !inner.contains("[[") {
+                                let end = i + 2 + rel + 2;
+                                spans.push((i, end, wiki_target(inner)));
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                b']' if seen_open && bytes.get(i + 1) == Some(&b'(') => {
+                    if let Some((dest, end)) = destination(line, i + 2) {
+                        spans.push((i + 1, end, markdown_target(dest)));
+                        i = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        spans
+    }
+
+    #[test]
+    fn the_one_pass_parser_finds_what_the_first_one_found() {
+        let spans = |line: &str| -> Vec<(usize, usize, Option<String>)> {
+            find_links(line).into_iter().map(|s| (s.start, s.end, s.target)).collect()
+        };
+        for line in [
+            "[[a]] [[b|c]] [x](y.md) [z](<w v.md> \"t\")",
+            "[[a [[b]] c]]",
+            "[[[x]]]",
+            "[[[[x]] [[y]]",
+            "[a](b (c) d) [e](f(g)h.md)",
+            "[a](<b) [c](d>) e)",
+            "](x) [a](( b) [c]( d",
+            "[a]](b)[[c]](d)",
+            "é[[à|ü]]—[ñ](ö.md)…",
+        ] {
+            assert_eq!(spans(line), reference_find_links(line), "{line}");
+        }
+        // Every short line over the characters the parser gives a meaning
+        // to, drawn in a fixed order.
+        let alphabet: Vec<char> = "[[]]()<> |#aé".chars().collect();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..40_000 {
+            let len = (next() % 24) as usize;
+            let line: String =
+                (0..len).map(|_| alphabet[(next() % alphabet.len() as u64) as usize]).collect();
+            assert_eq!(spans(&line), reference_find_links(&line), "{line:?}");
+        }
+    }
+
+    /// Runs `work` on a hostile note of about 2 MB and checks it comes back
+    /// in a time that only a pass (or a few) over the text can explain. The
+    /// first parser needed minutes to hours for each of these.
+    fn stays_linear(what: &str, note: &str, work: impl Fn(&str)) {
+        assert!(note.len() >= 1_900_000, "{what}: {} bytes", note.len());
+        let started = std::time::Instant::now();
+        work(note);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{what}: took {took:?}");
+    }
+
+    #[test]
+    fn hostile_lines_are_read_in_one_pass() {
+        let n = 2_000_000;
+        // `extract_links` only reads the start of a note this large; the
+        // parsers themselves are given all of it.
+        let both = |note: &str| {
+            extract_links(note);
+            extract_tags(note);
+            for line in note.lines() {
+                find_links(&blank_inline_code(line));
+            }
+        };
+        let cases: Vec<(&str, String)> = vec![
+            ("openers that never close", "[".repeat(n)),
+            ("openers before one close", format!("{}x]]", "[".repeat(n))),
+            ("wiki openers apart", "[[ ".repeat(n / 3)),
+            ("wiki openers apart, one close", format!("{}]]", "[[a".repeat(n / 3))),
+            ("destinations that never close", format!("[{}", "](".repeat(n / 2))),
+            ("destinations with a title that never closes", format!("[{}", "]( x".repeat(n / 4))),
+            ("angled destinations that never close", format!("[{}", "](<".repeat(n / 3))),
+            ("angled destinations closed without a paren", format!("[{}>", "](<a".repeat(n / 4))),
+            ("angled and titled, mixed", format!("[{}>", "](<a]( b".repeat(n / 8))),
+            ("balanced parens that never end the link", format!("[]({}", "()".repeat(n / 2))),
+            ("nested destinations", format!("[{}", "](()".repeat(n / 4))),
+            ("nested destinations, closed late", format!("[{}{}", "](a(".repeat(n / 4), ")".repeat(8))),
+            ("many links and tags", "[[a#b]] #t [c](d.md#e) ".repeat(n / 23 + 1)),
+            (
+                "backtick runs that never close",
+                (1..2_000).map(|len| format!("{} [[a]] ", "`".repeat(len))).collect(),
+            ),
+            ("backtick pairs apart", "` `` ".repeat(n / 5)),
+        ];
+        for (what, note) in &cases {
+            stays_linear(what, note, both);
+        }
+        // The same on many lines rather than one.
+        let lines = "[[never closed\n".repeat(n / 15 + 1);
+        stays_linear("many lines", &lines, both);
+    }
+
+    #[test]
+    fn links_are_read_from_the_start_of_a_very_large_note() {
+        // A note of several megabytes: the links of its first megabyte
+        // are found, the rest of it is not read.
+        let filler = "plain text without any link\n".repeat(LINKS_MAX_BYTES / 28 - 10);
+        let note =
+            format!("[[first]]\n{filler}[[near the bound]]\n{}[[beyond]]\n", "x\n".repeat(LINKS_MAX_BYTES));
+        assert!(note.len() > 2 * LINKS_MAX_BYTES);
+        assert_eq!(links(&note), ["first", "near the bound"]);
+        // One line longer than the bound is cut where the bound falls.
+        let line = format!("[[a]] {} [[b]]", "é".repeat(LINKS_MAX_BYTES));
+        assert_eq!(links(&line), ["a"]);
+        // No note fills the link table without end.
+        let many: String = (0..LINKS_MAX_TARGETS + 500).map(|i| format!("[[n{i}]]\n")).collect();
+        assert!(many.len() < LINKS_MAX_BYTES);
+        let found = links(&many);
+        assert_eq!(found.len(), LINKS_MAX_TARGETS);
+        assert_eq!(found[LINKS_MAX_TARGETS - 1], format!("n{}", LINKS_MAX_TARGETS - 1));
+    }
+
+    #[test]
+    fn deep_parentheses_are_not_a_link() {
+        let nested = |depth: usize| format!("[a]({}x.md{})", "(".repeat(depth), ")".repeat(depth));
+        assert_eq!(links(&nested(3)), ["(((x.md)))"]);
+        assert_eq!(links(&nested(MAX_PAREN_DEPTH)).len(), 1);
+        assert!(links(&nested(MAX_PAREN_DEPTH + 1)).is_empty());
     }
 }

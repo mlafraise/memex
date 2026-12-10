@@ -13,3 +13,4 @@ diffy = "0.5"
 flate2 = "1"
 crc32fast = "1"
 tempfile.workspace = true
+tracing.workspace = true

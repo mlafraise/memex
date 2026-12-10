@@ -44,7 +44,9 @@ free_port() {
 start_server() {
   work="$(mktemp -d "${TMPDIR:-/tmp}/memex-e2e-XXXXXX")"
   port="$(free_port)"
-  printf 'data_dir = "%s/data"\nlisten = "127.0.0.1:%s"\n%s' "$work" "$port" "${EXTRA_CONFIG:-}" > "$work/config.toml"
+  # The stand-ins for mail and webhook destinations listen on loopback,
+  # which notification channels only reach with the operator's opt-out.
+  printf 'data_dir = "%s/data"\nlisten = "127.0.0.1:%s"\nnotify_allow_private = true\n%s' "$work" "$port" "${EXTRA_CONFIG:-}" > "$work/config.toml"
   "$BIN" serve --config "$work/config.toml" > "$work/server.log" 2>&1 &
   pid=$!
   key=""

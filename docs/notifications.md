@@ -19,7 +19,7 @@ with which address, then calls:
 
 ```rust
 let message = memex_notify::render(Event::Invitation, "fr", &params);
-let channel = memex_notify::build("smtp", &stored_config)?;
+let channel = memex_notify::build("smtp", &stored_config, policy)?;
 channel.send("ada@example.org", &message).await?;
 ```
 
@@ -28,8 +28,10 @@ channel.send("ada@example.org", &message).await?;
 Channels are managed by an administrator, in two equivalent places: the
 **Notifications** page of the administration in the app, and the `memex`
 program on the server. Both go through the same code and the same rules, and
-write to the same place (the database of the instance, where secrets are
-encrypted at rest).
+write to the same place: the database of the instance. Secrets are stored
+there as they are, since the server has to present them to the provider:
+whoever can read the database file can read them (see the
+[security model](security.md#notifications)).
 
 ### From the assistant
 
@@ -43,7 +45,8 @@ the reason.
 
 **Send a test message** asks for a recipient and shows what the provider
 answered, success or refusal, which is the quickest way to find a wrong key
-or an unverified sender domain.
+or an unverified sender domain. (The app shows less: see
+[Where a channel may send](#where-a-channel-may-send).)
 
 ### From the command line
 
@@ -69,7 +72,7 @@ sudo memex notify remove mail --yes
 | --- | --- |
 | `memex notify list` | The channels, their state and their fields. Secrets appear as `********`. |
 | `memex notify providers` | The providers and the fields each one takes. |
-| `memex notify set <channel>` | Creates the channel (`--kind` is then required) or changes it. `--field KEY=VALUE` is repeatable and an empty value clears the field; `--name` renames; `--enable` and `--disable` switch it. Fields that are not given keep their value. |
+| `memex notify set <channel>` | Creates the channel (`--kind` is then required) or changes it. `--field KEY=VALUE` is repeatable and an empty value clears the field; `--name` renames; `--enable` and `--disable` switch it. Fields that are not given keep their value, except that a new destination needs the secrets again (below). |
 | `memex notify test <channel>` | Sends a test message. `--to` is the recipient; by default, the first administrator's address for that kind of channel. |
 | `memex notify remove <channel>` | Deletes the channel, after confirmation (`--yes` to skip it). |
 
@@ -104,18 +107,23 @@ that sends a link therefore also works without this crate being configured.
 |---|---|---|
 | `invitation` | someone is invited to create an account | `inviter`, `role` |
 | `password_reset` | a password-reset link is issued | — |
-| `email_verification` | an address must be confirmed: at sign-up on an instance with open registration, or when it changes there | — |
+| `email_verification` | an address must be confirmed: at sign-up on an instance with open registration, when it changes there, or for an account created there from an invitation | — |
 | `account_exists` | someone signs up with an address that already has an account (sent to that address) | — |
-| `share_invitation` | a folder is shared with an address that has no account yet; `url` is the sign-up page | `actor`, `brain` |
+| `email_change_requested` | a change of the account's address is asked for; sent to the address the account still has | `address` |
+| `email_changed` | the address of the account changed; sent to the address it had | `address` |
+| `share_invitation` | a folder is shared with an address that has no account yet; `url` is the sign-up page | `actor`, `brain` (see below) |
 | `access_granted` | a user gets access to a brain, a folder or a note | `actor`, `brain`, `path`, `level` |
 | `ai_connected` | an AI application (MCP client) is connected to the account; `url` is the page where it can be revoked | `client` |
 | `update_available` | a new version of Memex is published (administrators) | `version`, `current` |
 | `test` | an administrator presses "Send a test message" | — |
 
 Users choose their channels per event in their preferences, for every event
-except `test` and the three that go to a bare e-mail address
-(`email_verification`, `account_exists`, `share_invitation`). Those are the
-reason [open registration](hosting.md) needs an e-mail channel.
+except `test`, the three that go to a bare e-mail address
+(`email_verification`, `account_exists`, `share_invitation`) and the two
+warnings about the address of the account (`email_change_requested`,
+`email_changed`), which go by e-mail to the address being replaced whatever
+the preferences say. The first three are the reason
+[open registration](hosting.md) needs an e-mail channel.
 
 Missing parameters render as empty text, and the sentences built around the
 optional ones (`inviter`, `role`, `actor`, `path`, `level`, `current`) are
@@ -124,6 +132,19 @@ translate `role` and `level` before passing them.
 
 A rendered message has a subject, a plain-text body (which ends with the link
 when there is one), and an HTML body used only by e-mail providers.
+
+`share_invitation` is the one message that carries text chosen by a member
+(their name, the name of their brain) to someone who is not one and asked
+for nothing. That text is therefore kept out of the subject, and in the
+body it is shown between quotation marks and made inert: the dots of
+anything shaped like a host name become `[.]`, `://` is broken, quotation
+marks and invisible or text-direction characters are removed, and it is cut
+at 80 characters. No mail client turns it into a link, and it cannot pass
+for a sentence of the instance. Such messages are also counted: 20 an hour
+per client address (a `/64` for IPv6) and 100 an hour for the instance,
+besides the 30 shares by address an account may make in an hour. Past a
+count the share is recorded and answered as usual, and waits for the person
+to sign up; only the message is not sent.
 
 ## Providers
 
@@ -134,6 +155,59 @@ are never sent back to the admin UI: it receives an empty value and a
 Every HTTP call has a 15-second timeout, does not follow redirects, and
 reports a non-2xx answer with its status and the beginning of its body.
 Secrets and URLs that embed them are never part of an error message.
+
+### Where a channel may send
+
+Whoever configures a channel decides where the server connects, and the
+server sends its secrets there. Three rules follow.
+
+**A new destination needs the secrets again.** A change of `host`, `port`
+or `encryption` (SMTP), of `api_base` (Resend, Telegram, Twilio) or of `url`
+(webhook) is refused with `error-channel-secrets-required` unless the same
+request gives every secret the channel stores (or clears it with `null`).
+Without this, an administrator who cannot read an API key could point the
+channel at a server of their own and receive it. Other fields change as
+before, with the secret left empty. From the command line:
+
+```sh
+sudo MEMEX_NOTIFY_API_KEY=re_xxxxxxxx memex notify set mail \
+    --field api_base=https://api.eu.example
+```
+
+**HTTP providers only reach public addresses, over `https`.** `api_base`
+and `url` go through the guard of
+[outgoing webhooks](integrations.md#outgoing-webhooks): `https` only, no
+credentials in the URL, the host is resolved once when a message leaves, a
+single loopback, private, link-local or otherwise non-public address among
+its answers refuses the message, the connection is pinned to the address
+that was checked, redirects are not followed and no proxy from the
+environment is used. A URL that names a private address is refused when the
+channel is saved; one that hides it behind a name, when a message leaves.
+
+To send to a service on the server's own network (a self-hosted chat, a
+relay of webhooks), set in `/etc/memex/config.toml` and restart:
+
+```toml
+notify_allow_private = true
+```
+
+It lifts the scheme and address rules for notification channels, and only
+for them (`webhooks_allow_private` is the setting of outgoing note
+webhooks). It is not a setting of the app: with it, an administrator of
+the instance can make the server call what only the server reaches.
+
+**SMTP is not held to the address rule.** A relay on the server itself or
+on its network is an ordinary way to send mail, so `host` may be private.
+The first rule still applies to it, and what a relay answers is not handed
+back through the API.
+
+**The test button of the app shows a status, not an answer.**
+`POST /api/v1/admin/notify/channels/{id}/test` answers `{"ok": false,
+"error": "the provider answered with status 403"}` or a reason found by
+the server itself (an invalid setting, a refused destination, "could not
+reach the provider"). The body of the provider's answer is written to the
+server log and shown by `memex notify test`, which only someone on the
+server can run.
 
 ### `smtp` — e-mail through any SMTP server
 
@@ -222,9 +296,9 @@ Caveats, which come from WhatsApp rather than from Memex:
 
 | Field | Required | Notes |
 |---|---|---|
-| `url` | yes | where the message is POSTed |
+| `url` | yes | where the message is POSTed; `https`, and a public address (see [Where a channel may send](#where-a-channel-may-send)) |
 | `format` | no | `json` (default), `discord` or `slack` |
-| `secret` | no, *secret* | signs the body, see below |
+| `secret` | no, *secret* | signs each request, see below |
 
 A webhook has a fixed destination: there is no per-user address, so it suits
 a shared team channel (or your own automation).
@@ -238,6 +312,7 @@ a shared team channel (or your own automation).
 
   ```json
   {
+    "id": "0b6f3c1e-5a0d-4f6e-9a57-3f0e2c8f6c11",
     "event": "invitation",
     "subject": "You are invited to join brain.example.org",
     "text": "Hello Ada, ...",
@@ -245,20 +320,50 @@ a shared team channel (or your own automation).
   }
   ```
 
-  `event` is absent when the message was not rendered from an event, and
-  `action_url` is `null` when there is no link.
+  `id` is unique to the message. `event` is absent when the message was
+  not rendered from an event, and `action_url` is `null` when there is no
+  link.
 
 Webhook URLs are credentials: anyone who knows one can post to the channel.
 
-When `secret` is set, every request carries
-`X-Memex-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw request body
-keyed with the secret. Verify it on your side before trusting the payload
-(compare in constant time):
+Every request carries two headers, whatever the format:
+
+```
+X-Memex-Timestamp: 1767225600      (Unix time of the request)
+X-Memex-Delivery: 0b6f3c1e-…       (the `id` of the json format)
+```
+
+When `secret` is set it also carries `X-Memex-Signature: v1=<hex>`: the
+HMAC-SHA256, keyed with the secret, of `<timestamp>.<raw body>`. This is
+the signature of [outgoing note webhooks](integrations.md#outgoing-webhooks),
+so one verifier serves both. On your side, before trusting the payload:
+
+1. recompute the signature over the bytes received and compare in constant
+   time;
+2. refuse a timestamp more than five minutes from your clock;
+3. refuse an `id` you have already accepted (keep them for those five
+   minutes).
+
+The time and the id are both covered by the signature, so a captured
+request can neither be sent again later nor under a fresh timestamp.
 
 ```python
-expected = "sha256=" + hmac.new(secret, request.body, hashlib.sha256).hexdigest()
-hmac.compare_digest(expected, request.headers["X-Memex-Signature"])
+timestamp = request.headers["X-Memex-Timestamp"]
+signed = timestamp.encode() + b"." + request.body
+expected = "v1=" + hmac.new(secret, signed, hashlib.sha256).hexdigest()
+ok = (
+    hmac.compare_digest(expected, request.headers["X-Memex-Signature"])
+    and abs(time.time() - int(timestamp)) <= 300
+    and first_time_seen(json.loads(request.body)["id"])
+)
 ```
+
+> **Changed.** Earlier versions sent `X-Memex-Signature: sha256=<hex>`, the
+> HMAC of the body alone, with no timestamp and no id: a request captured
+> once could be replayed for ever. A receiver that verifies the old form
+> must be updated as above; it will otherwise refuse every message. Plain
+> `http://` URLs are no longer accepted either, unless
+> `notify_allow_private` is set.
 
 ## Adding a provider
 
@@ -269,14 +374,17 @@ Adding a channel or a provider means implementing one trait in one file.
      addressed (`AddressKind`), and the configuration fields. The admin UI
      renders its form from this description; nothing else has to change
      there.
-   - `pub fn build(config: &serde_json::Value) -> Result<Box<dyn Channel>, NotifyError>`
+   - `pub fn build(config: &serde_json::Value, policy: Policy) -> Result<Box<dyn Channel>, NotifyError>`
      — validates the configuration (`NotifyError::Config`) and returns your
      type implementing `Channel` (`kind()` and `async send(to, message)`).
 
    `telegram.rs` is a good model for an HTTP API: read the fields with
-   `Fields`, send with `http::execute` (timeout, error mapping and secret
+   `Fields`, check the URL with `http::destination` and send with
+   `http::post` (the address guard, timeout, error mapping and secret
    hygiene are handled there), and use `Message::plain()` for services
-   without a subject line.
+   without a subject line. Mark the fields that decide where the provider
+   connects with `.destination()` (`FieldSpec::url` already is one): a
+   change of those asks for the secrets again.
 2. **Register it** in `src/providers/mod.rs`: one `pub mod` line and one line
    in `REGISTRY`.
 3. **Add the labels** to `locales/en/notify.ftl` and `locales/fr/notify.ftl`

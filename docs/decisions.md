@@ -122,7 +122,11 @@ Add an entry when a change settles a question a future reader would ask.
   administer the server and could read the files on disk anyway. On an
   instance anyone can join (`registration` is `open`) the role gives no
   access to brains: the people who run a public instance should not come
-  across other people's notes while doing so. It is documented as an
+  across other people's notes while doing so. That promise outlives the
+  setting: what was created while anyone could join stays out of the
+  role's reach after registration is closed, or closing it would be a
+  way to read what strangers were told was theirs. The role still shows
+  the name and the owners of every brain, which running an instance takes. It is documented as an
   application rule, not as protection against whoever controls the
   machine ([hosting](hosting.md)).
 - **Members cannot create brains by default** (`allow_member_brains` is
