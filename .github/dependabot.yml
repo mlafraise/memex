@@ -1,6 +1,9 @@
 # Weekly updates of the actions the workflows are pinned to and of the
-# three Cargo lockfiles. Actions are pinned by commit, with the version in
-# a comment that Dependabot keeps in step.
+# three Cargo lockfiles: one grouped pull request per directory. Actions
+# are pinned by commit, with the version in a comment that Dependabot keeps
+# in step. Major versions of crates are left out: they change interfaces
+# and are taken by hand, together where they depend on each other (the
+# cryptography crates). The audit workflow reports known vulnerabilities.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -18,6 +21,9 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /crates/memex-ui
@@ -26,6 +32,9 @@ updates:
     groups:
       cargo-ui:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /apps/desktop/src-tauri
@@ -34,3 +43,6 @@ updates:
     groups:
       cargo-desktop:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
