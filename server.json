@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mlafraise/memex",
+  "title": "Memex",
+  "description": "Long-term memory for your AI assistants, shared with your team. Markdown notes, self-hostable.",
+  "version": "0.1.0",
+  "websiteUrl": "https://openmemex.dev",
+  "repository": {
+    "url": "https://github.com/mlafraise/memex",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://app.openmemex.dev/mcp"
+    }
+  ]
+}
