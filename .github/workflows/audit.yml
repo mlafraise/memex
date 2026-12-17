@@ -31,13 +31,13 @@ jobs:
           - crates/memex-ui/Cargo.lock
           - apps/desktop/src-tauri/Cargo.lock
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env:
           # The repository uses SHA-256 object ids; checkout's `git init` defaults to SHA-1.
           GIT_DEFAULT_HASH: sha256
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit
       - name: Audit ${{ matrix.lockfile }}
